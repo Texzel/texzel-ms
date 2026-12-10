@@ -2,15 +2,15 @@
 
 texzel-ms runs the speech and text models of a self-hosted transcription server on one GPU machine, from one manifest and one command.
 
-A speech server needs many models at once: speech recognition (ASR) per language, speaker turns, translation,
-embeddings, text to speech. Together they do not fit on a 12 GB card. One crash or out of memory error should not take the others down.
+Speech recognition (ASR) per language, speaker turns, translation, embeddings and text to speech add up to more models
+than a 12 GB card holds, and a crash or out of memory error in one should not take the others down.
 
 texzel-ms lists every engine, model and service in `manifest.toml`. It downloads and checks them, then runs them as
 systemd user services behind [llama-swap](https://github.com/mostlygeek/llama-swap), a proxy that starts each model on demand and swaps
 groups of models on the card.
 
-It is for people who run their own speech server on their own NVIDIA card and want it reproducible. AMD, Intel, Vulkan and
-processor only backends are built in but untested.
+The target is a reproducible speech server on your own NVIDIA card. AMD, Intel, Vulkan and
+CPU only backends are built in but untested.
 
 ## Highlights
 
@@ -133,8 +133,8 @@ stateDiagram-v2
 | --- | --- |
 | `services/router` | Runs texzel-sr (installed by tag into its venv) with `box_plugin.py`: the lease routes, the busy reasons for `/idle`, the 503 for memos while a lease is open |
 | `services/speakers` | pyannote speaker turns, one job at a time |
-| `services/preprocess` | Silero VAD (voice activity detection: where speech is) and YAMNet sound labels per chunk, on the processor |
-| `services/parakeet` | Optional English on the processor: NVIDIA Parakeet TDT 0.6B v2 int8 through sherpa-onnx |
+| `services/preprocess` | Silero VAD (voice activity detection: where speech is) and YAMNet sound labels per chunk, on the CPU |
+| `services/parakeet` | Optional English on the CPU: NVIDIA Parakeet TDT 0.6B v2 int8 through sherpa-onnx |
 | `services/tts` | Text to speech with an OpenAI shaped `/v1/audio/speech` ([docs/TTS.md](docs/TTS.md)) |
 | `services/dashboard` | The dashboard ([services/dashboard/README.md](services/dashboard/README.md)) |
 | `services/mtls-front` | An optional Caddy front for mutual TLS ([docs/MTLS.md](docs/MTLS.md)) |
@@ -152,8 +152,8 @@ Everything is on port 8090. llama-swap's OpenAI routes (`/v1/chat/completions`, 
 | `gemma4-e4b` | Gemma 4 E4B, all text jobs (translation, notes, chat) | `/v1/chat/completions` |
 | `bge-m3` / `bge-reranker` | Embeddings (1024 dimensions, 100+ languages) and reranking | `/v1/embeddings` / `/v1/rerank` |
 | `speakers` | pyannote community-1 speaker turns | reached through `auto` (`/v1/speakers`) |
-| `preprocess` | Speech regions, sound labels, SNR (processor) | `/upstream/preprocess/v1/preprocess` |
-| `tts` | Text to speech: Piper on the processor, Kokoro on the card under a voice lease | `/upstream/tts/v1/audio/speech` |
+| `preprocess` | Speech regions, sound labels, SNR (CPU) | `/upstream/preprocess/v1/preprocess` |
+| `tts` | Text to speech: Piper on the CPU, Kokoro on the card under a voice lease | `/upstream/tts/v1/audio/speech` |
 | `parakeet`, `parakeet-gpu` | Optional English (`stack fetch parakeet-tdt-v2-int8`, router `PROFILE=cpu-english`) | `/v1/audio/transcriptions` |
 
 llama-swap's own `/running` and `/health` show what is loaded. `bin/stack export texzel` prints these endpoints for Texzel's `config.yaml`.
@@ -211,12 +211,12 @@ flowchart LR
 ```
 
 The backend picks the llama.cpp and CrispASR builds, the PyTorch wheels and the memory query; only `scripts/gpu.py` runs a vendor tool.
-`parakeet-gpu` is CUDA only and falls back to Parakeet on the processor. pyannote runs on the processor under `vulkan` and `cpu`. Details,
+`parakeet-gpu` is CUDA only and falls back to Parakeet on the CPU. pyannote runs on the CPU under `vulkan` and `cpu`. Details,
 and every model's fallback: [docs/BACKENDS.md](docs/BACKENDS.md).
 
 ## Choosing a configuration by GPU memory
 
-Less memory means smaller models, and the stack accepts that. It never adds heavy workarounds. The out of memory
+On a smaller card the stack uses smaller models and adds no heavy workarounds. The out of memory
 ladder (below) stays on every tier.
 
 The repository ships one layout, the 12 GB one. It runs as is on 12 GB and more, and on 8 GB with
@@ -249,19 +249,19 @@ flowchart LR
 
 | | No GPU | 4 GB (Small) | 6 GB (Compact) | 8 GB (Balanced) | 12 GB (Full) | 16 GB or more |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Settings** | `backend = "cpu"`; overlay: omniASR 1B Q8, Gemma 4 E2B | overlay: omniASR 1B Q8, Gemma 4 E2B; the `asr` group swaps (one model on the card) | overlay: Gemma 4 E2B in the text group, bge-m3 on the processor | published layout; `[stack] min_vram_mb = 7500` in `stack.local.toml` | published layout | published layout; optionally an overlay fragment that makes the groups non exclusive |
-| **Speech models** | omniASR 1B Q8 and Cohere on the processor | omniASR 1B Q8 (2,250 MiB peak), then Cohere 2 Q4 (1,860) for English chunks [C] | omniASR 3B Q4 with Cohere 2 Q4: 4,586 MiB peak [C] | the same pair [C] | the same pair [M12] | the same pair |
-| **Text models** | Gemma 4 E2B on the processor | Gemma 4 E2B (1,600 MiB peak) | Gemma 4 E2B | Gemma 4 E4B, bge-m3, bge-reranker | the same | the same |
+| **Settings** | `backend = "cpu"`; overlay: omniASR 1B Q8, Gemma 4 E2B | overlay: omniASR 1B Q8, Gemma 4 E2B; the `asr` group swaps (one model on the card) | overlay: Gemma 4 E2B in the text group, bge-m3 on the CPU | published layout; `[stack] min_vram_mb = 7500` in `stack.local.toml` | published layout | published layout; optionally an overlay fragment that makes the groups non exclusive |
+| **Speech models** | omniASR 1B Q8 and Cohere on the CPU | omniASR 1B Q8 (2,250 MiB peak), then Cohere 2 Q4 (1,860) for English chunks [C] | omniASR 3B Q4 with Cohere 2 Q4: 4,586 MiB peak [C] | the same pair [C] | the same pair [M12] | the same pair |
+| **Text models** | Gemma 4 E2B on the CPU | Gemma 4 E2B (1,600 MiB peak) | Gemma 4 E2B | Gemma 4 E4B, bge-m3, bge-reranker | the same | the same |
 | **Layout** | none | staged, one model at a time | staged | staged | staged: 5.4 GB peak for 30 minutes [M12] | staged, or all loaded: 10,913 MiB peak [M12] |
 | **ASR mode** | on-demand | on-demand | on-demand | on-demand or always-on | always-on | always-on |
-| **Works** | memos and long jobs, slowly; speakers on the processor | memos, long jobs, speakers, translation; English read again by Cohere | everything; voice with Piper, one language at a time (Cohere 2 plus E2B: 3,460 MiB [C]) | everything; English voice set 6,798 MiB [C], Kokoro when there is room | everything [M12] | everything, with no reload between stages |
+| **Works** | memos and long jobs, slowly; speakers on the CPU | memos, long jobs, speakers, translation; English read again by Cohere | everything; voice with Piper, one language at a time (Cohere 2 plus E2B: 3,460 MiB [C]) | everything; English voice set 6,798 MiB [C], Kokoro when there is room | everything [M12] | everything, with no reload between stages |
 | **Does not** | voice (70 s a turn [Mcap]) | voice (11 to 13 s a turn [Mcap]) | Kokoro on the card | voice for any language at once with Gemma 4 E4B (8,636 MiB [C]) | | |
 | **Speed** | memo 33 s warm; 3 minutes of audio in 602 s [Mcap] | memo 12.6 s warm; 30 minutes in 359 s [Mcap] | memo 1.4 s warm; 30 minutes in 190 s [Mcap] | memo 1.8 s warm; 30 minutes in 199 s [Mcap] | memo 2.4 s warm; 30 minutes in 203.5 s [M12] | 30 minutes in 197 s, all loaded [M12] |
 | **Quality** | as Small | Tamil CER 9.5 instead of 7.8; English as Full; Gemma E2B | speech as Full; Gemma E2B scored 43 of 60 against 46 for E4B | as Full | the reference | as Full |
-| **On the processor** | everything | the router, VAD, Piper | the router, VAD, bge-m3, Piper | the router, VAD, Piper when Kokoro does not fit | the router, VAD, Piper | the router, VAD |
+| **On the CPU** | everything | the router, VAD, Piper | the router, VAD, bge-m3, Piper | the router, VAD, Piper when Kokoro does not fit | the router, VAD, Piper | the router, VAD |
 
 * The quality figures [M12] are character error rates on 50 public clips per language and Gemma's score on 30 owner style
-  questions. If a tier's pair does not fit at run time, the ladder takes omniASR 1B Q8 (when named) or the processor.
+  questions. If a tier's pair does not fit at run time, the ladder takes omniASR 1B Q8 (when named) or the CPU.
 * The [Mcap] speed times on 4 and 6 GB used omniASR 1B Q8 with Cohere 1 Q6_K. The layouts above, with Cohere 2, are not measured
   yet.
 
@@ -318,7 +318,7 @@ means 1 hour of audio in about 100 s). FLEURS is Google's public speech test set
 Texzel is a self-hosted voice recorder system: you wear a small recorder, and your own server turns the day's audio into searchable
 text, summaries and notes. It works in English, Tamil, Sinhala and mixed speech.
 
-texzel-ms is the GPU box under the speech step:
+texzel-ms provides the models that texzel-sr calls:
 
 ```mermaid
 flowchart LR
