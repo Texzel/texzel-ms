@@ -1,0 +1,9 @@
+engines/
+models/
+generated/
+logs/
+services/*/.venv/
+__pycache__/
+*.env
+settings.toml
+stack.local.toml

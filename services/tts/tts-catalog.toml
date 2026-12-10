@@ -1,0 +1,270 @@
+# TTS catalog (WP-V5, texzel docs/plan-voice-ask.md section 5). Read by services/tts/tts.py. The picker lists only what is here.
+#
+# Fields per model (the `[models.<id>]` table):
+#   engine        adapter: "crispasr" (a warm `crispasr --server`, or `--backend X --tts` as the fallback), "transformers" (a Hugging Face VITS model on the CPU),
+#                 "onnx-kitten" (Kitten TTS 0.8 nano through onnxruntime, services/tts/kitten.py)
+#   backend       the CrispASR backend name (crispasr engine only)
+#   description   one line for the picker
+#   languages     ISO codes the model speaks; language_mode: english_only, listed or any (plan 7.9)
+#   voices        voice ids the request may name; default_voice is used when the request names none
+#   devices       where it can run: "cpu", "gpu". A model on one device only is never offered on the other (Kokoro: gpu only)
+#   cpu_rtf, gpu_rtf   measured on the box 2026-11-28 (compute time over audio time; below 1.0 is faster than real time)
+#   vram_mb, ram_mb    measured with the CUDA context, else omitted (unknown)
+#   code_license, weights_license   what the picker shows. commercial: "yes", "no" (shown as "Personal use only", never a default)
+#                  or "check" (the licence text must be read first)
+#   tested        the date of the test run on the box; intelligible = false marks a model that failed the read back test
+#   accept_license  a CrispASR licence tag passed as --accept-license (OmniVoice: omnivoice-terms)
+#   excluded      true: listed for the record, never installable or selectable
+#   [[models.<id>.files]]   optional flag = "--codec-model" or "--voice": the file is passed to CrispASR with that flag (companion files). Source URL, sha256 and size. The download is refused when the sha256 is empty ("hash pending") or when
+#                  the downloaded file does not match it. Fill a pending hash with `tts.py hash <file>` on a file you trust.
+# The default model of the Reply voice (owner decisions 2026-11-28):
+#   GPU of 8 GB or more:   kokoro-82m, on the GPU, inside the voice group and the lease
+#   everything else:       piper-lessac on the CPU (no GPU, a card under 8 GB, the lease refused, a busy hook says the card is in use)
+
+[defaults]
+gpu = "kokoro-82m"
+cpu = "piper-lessac"
+min_gpu_mb = 8192            # the card total under which the GPU default is not used
+
+[models.piper-lessac]
+engine = "crispasr"
+backend = "piper"
+description = "Piper, US English, one voice (the fallback voice, runs on the processor)"
+languages = ["en"]
+language_mode = "english_only"
+voices = ["lessac"]
+default_voice = "lessac"
+devices = ["cpu"]
+cpu_rtf = 0.36
+ram_mb = 150
+code_license = "GPL-3.0 (Piper and espeak-ng)"
+weights_license = "Blizzard 2013 Lessac licence (https://www.cstr.ed.ac.uk/projects/blizzard/2013/lessac_blizzard2013/license.html)"
+commercial = "check"
+tested = "2026-11-28"
+[[models.piper-lessac.files]]
+name = "piper-en_US-lessac-medium-f16.gguf"
+url = "https://huggingface.co/cstr/piper-en_US-lessac-medium-GGUF/resolve/main/piper-en_US-lessac-medium-f16.gguf"
+sha256 = "6ca2e48e6e3fa5874b553328f61dcf150fe4be9f8b15d60d3629ddc640cf17fa"
+size = 31418784
+
+[models.kokoro-82m]
+engine = "crispasr"
+backend = "kokoro"
+description = "Kokoro 82M, English, 8 voices. Needs the GPU (3.5 times slower than real time on this processor)"
+languages = ["en"]
+language_mode = "english_only"
+voices = ["af_heart", "df_eva", "df_victoria", "dm_bernd", "dm_martin", "ef_dora", "ff_siwis"]
+default_voice = "af_heart"
+devices = ["gpu"]
+cpu_rtf = 3.5
+gpu_rtf = 0.25
+vram_mb = 888
+code_license = "Apache-2.0"
+weights_license = "Apache-2.0"
+commercial = "yes"
+tested = "2026-11-28"
+[[models.kokoro-82m.files]]
+name = "kokoro-82m-q8_0.gguf"
+url = "https://huggingface.co/cstr/kokoro-82m-GGUF/resolve/main/kokoro-82m-q8_0.gguf"
+sha256 = "3c8b60064b287a10abd35396a59c9981675c618db8bc91bd290db63f55eb492d"
+size = 141322336
+[[models.kokoro-82m.files]]
+name = "kokoro-voice-af_heart.gguf"
+url = "https://huggingface.co/cstr/kokoro-voices-GGUF/resolve/main/kokoro-voice-af_heart.gguf"
+sha256 = "14463a5a5204a16a382b2da87b4b0206fcda225b44b7c4627999eb527f49c018"
+size = 522784
+
+[models.kitten-nano-08]
+engine = "onnx-kitten"   # services/tts/kitten.py: onnxruntime and espeak-ng on the processor (needs numpy, onnxruntime, phonemizer, espeakng-loader in services/tts/.venv)
+description = "Kitten TTS 0.8 nano int8, English, 8 voices. A small voice for the processor (ONNX through onnxruntime)"
+languages = ["en"]
+language_mode = "english_only"
+voices = ["Bella", "Jasper", "Luna", "Bruno", "Rosie", "Hugo", "Kiki", "Leo"]
+default_voice = "Bella"
+devices = ["cpu"]
+cpu_rtf = 0.19
+ram_mb = 200
+code_license = "Apache-2.0"
+weights_license = "Apache-2.0"
+commercial = "yes"
+tested = "2026-11-28"
+[[models.kitten-nano-08.files]]
+name = "kitten_tts_nano_v0_8.onnx"
+url = "https://huggingface.co/KittenML/kitten-tts-nano-0.8-int8/resolve/main/kitten_tts_nano_v0_8.onnx"
+sha256 = "f7b0afcbee92870b32b8e0276d855b954dc25470c9f051b376ac7eee537c76fc"
+size = 24369971
+[[models.kitten-nano-08.files]]
+name = "voices.npz"
+url = "https://huggingface.co/KittenML/kitten-tts-nano-0.8-int8/resolve/main/voices.npz"
+sha256 = "8aa7cee235abb0739cb51e6559685f65a4dacd95568833d05699b1633f519b3f"
+size = 3278902
+[[models.kitten-nano-08.files]]
+name = "config.json"
+url = "https://huggingface.co/KittenML/kitten-tts-nano-0.8-int8/resolve/main/config.json"
+sha256 = "b66006ccbeccd4de5fc3c9272059c47f5725df7215fd889785c03602652fab64"
+size = 688
+
+[models.supertonic-3]
+engine = "crispasr"
+backend = "supertonic"
+description = "Supertonic 3, English. Fast on the GPU, 1.2 times slower than real time on the processor. Its repository is archived"
+languages = ["en"]
+language_mode = "english_only"
+voices = ["default"]
+default_voice = "default"
+devices = ["gpu"]
+cpu_rtf = 1.24
+gpu_rtf = 0.15
+vram_mb = 716
+code_license = "MIT"
+weights_license = "OpenRAIL-M"
+commercial = "check"
+tested = "2026-11-28"
+[[models.supertonic-3.files]]
+name = "supertonic3-f16.gguf"
+url = "https://huggingface.co/cstr/supertonic-3-GGUF/resolve/main/supertonic3-f16.gguf"
+sha256 = "46d3fed1cfd60bd631cdd9f618426c5c072f92b8fed3b0c3fdedf6e43869ceff"
+size = 200332512
+
+[models.melotts-en]
+engine = "crispasr"
+backend = "melotts"
+description = "MeloTTS English v2 (needs a BERT file as well)"
+languages = ["en"]
+language_mode = "english_only"
+voices = ["default"]
+default_voice = "default"
+devices = ["gpu"]
+cpu_rtf = 1.9
+gpu_rtf = 0.25
+vram_mb = 522
+code_license = "MIT"
+weights_license = "MIT"
+commercial = "yes"
+tested = "2026-11-28"
+[[models.melotts-en.files]]
+name = "melotts-en-v2-f16.gguf"
+url = "https://huggingface.co/cstr/melotts-en-v2-GGUF/resolve/35522347b1bed9a913d6894803c5cab929ae42a5/melotts-en-v2-f16.gguf"
+sha256 = "68c82ea2a18fd8e9d01c37a286a17fcfa630dfe7dbbd0bd08e7454e313e78fd8"
+size = 97429824
+[[models.melotts-en.files]]
+name = "bert-base-uncased.gguf"
+url = "https://huggingface.co/cstr/melotts-en-v2-GGUF/resolve/35522347b1bed9a913d6894803c5cab929ae42a5/bert-base-uncased.gguf"
+sha256 = "f7437929246c43d7300cbf6ff39b4715669a6053661117df99a456bdc5e8ecba"
+size = 237850688
+
+[models.qwen3-tts-06b]
+engine = "crispasr"
+backend = "qwen3-tts-customvoice"
+description = "Qwen3-TTS 0.6B CustomVoice, nine preset speakers (no voice cloning). Fastest of the large models. Card only, and alone: with the voice group it peaks near 11.2 GB"
+languages = ["zh", "en", "ja", "ko", "de", "fr", "ru", "pt", "es", "it"]
+language_mode = "listed"
+voices = ["aiden", "ono_anna", "ryan", "serena", "sohee", "uncle_fu", "vivian", "dylan", "eric"]
+default_voice = "aiden"
+devices = ["gpu"]
+gpu_rtf = 0.22
+vram_mb = 2708   # CustomVoice build on the box 2026-11-28 (the Base build was 2115)
+code_license = "Apache-2.0"
+weights_license = "Apache-2.0"
+commercial = "yes"
+tested = "2026-11-28"
+# The Base build (cloning) was measured first (RTF 0.22, 2,115 MiB); the CustomVoice build ran through this service on 2026-11-28 (2,708 MiB peak). CrispASR asks for --i-have-rights with every Base voice,
+# even a synthetic pack, and that is the operator's own attestation, so the catalog uses the CustomVoice build: fixed speakers, no cloning.
+[[models.qwen3-tts-06b.files]]
+name = "qwen3-tts-12hz-0.6b-customvoice-q8_0.gguf"
+url = "https://huggingface.co/cstr/qwen3-tts-0.6b-customvoice-GGUF/resolve/main/qwen3-tts-12hz-0.6b-customvoice-q8_0.gguf"
+sha256 = "5227dcbc4df7c5533341d111cc469fa491a48e722b23dd10f553181b52dff2d9"
+size = 967980192
+[[models.qwen3-tts-06b.files]]
+name = "qwen3-tts-tokenizer-12hz.gguf"
+url = "https://huggingface.co/cstr/qwen3-tts-tokenizer-12hz-GGUF/resolve/main/qwen3-tts-tokenizer-12hz.gguf"
+sha256 = "70dc95dbfdd9aa5d9d406236ff771d061bf17b0cda02a72513953355606e719b"
+size = 358453280
+flag = "--codec-model"
+
+[models.omnivoice]
+engine = "crispasr"
+backend = "omnivoice"
+description = "OmniVoice (k2-fsa), 646 languages including Tamil and Sinhala (Sinhala is partly understandable). Personal use only. Card only, 1.55 GB: it replaces Kokoro in the voice group and does not fit beside it"
+languages = ["en", "ta", "si"]
+language_mode = "any"
+voices = ["default"]
+default_voice = "default"
+devices = ["gpu"]
+cpu_rtf = 24
+gpu_rtf = 0.38
+vram_mb = 1548
+code_license = "Apache-2.0"
+weights_license = "CC-BY-NC (no version stated; Emilia training data). Codec: Boson Higgs Audio 2 Community License"
+commercial = "no"
+tested = "2026-11-28"
+accept_license = "omnivoice-terms"   # CrispASR asks the operator to state that the model's terms are followed
+[[models.omnivoice.files]]
+name = "omnivoice-q8_0.gguf"
+url = "https://huggingface.co/cstr/omnivoice-GGUF/resolve/main/omnivoice-q8_0.gguf"
+sha256 = "9d8835c80d50cce6ba66bed60c31e94836a7f990c40d2e22496c0b6710c98bb5"
+size = 817748544
+[[models.omnivoice.files]]
+name = "omnivoice-tokenizer-q8_0.gguf"
+url = "https://huggingface.co/cstr/omnivoice-GGUF/resolve/main/omnivoice-tokenizer-q8_0.gguf"
+sha256 = "8558f5f37fe33eece14f208a852cc9cd609040a3f76eaff37e1b21da350789c5"
+size = 320239104
+flag = "--codec-model"
+
+[models.mms-tts-tam]
+engine = "transformers"
+description = "MMS-TTS Tamil (36M VITS, processor). Personal use only. Flat prosody"
+languages = ["ta"]
+language_mode = "listed"
+voices = ["default"]
+default_voice = "default"
+devices = ["cpu"]
+cpu_rtf = 0.56
+ram_mb = 500
+code_license = "MIT"
+weights_license = "CC-BY-NC-4.0"
+commercial = "no"
+tested = "2026-11-28"
+hf_repo = "facebook/mms-tts-tam"
+[[models.mms-tts-tam.files]]
+name = "config.json"
+url = "https://huggingface.co/facebook/mms-tts-tam/resolve/main/config.json"
+sha256 = "67fc1825dd729d7c90de1a56eff72eaa0c51cae0d3f5d7b7fa0d8bb250d81a66"
+size = 1641
+[[models.mms-tts-tam.files]]
+name = "model.safetensors"
+url = "https://huggingface.co/facebook/mms-tts-tam/resolve/main/model.safetensors"
+sha256 = "29357e85c7f86f7725b6ff7bab78d1963899c16c2874da1db3a7d6b90f36b050"
+size = 145242872
+[[models.mms-tts-tam.files]]
+name = "tokenizer_config.json"
+url = "https://huggingface.co/facebook/mms-tts-tam/resolve/main/tokenizer_config.json"
+sha256 = "889af724d5b422f85fe68182ee2dd5be63f467035c08ee3516673c24a4949d6f"
+size = 287
+[[models.mms-tts-tam.files]]
+name = "vocab.json"
+url = "https://huggingface.co/facebook/mms-tts-tam/resolve/main/vocab.json"
+sha256 = "48ed668a0057168f1ddcdeb056fa202075c7bf86292cde92d67318c71c1a9651"
+size = 721
+
+[models.pocket-tts]
+engine = "crispasr"
+backend = "pocket-tts"
+description = "Pocket TTS. Excluded: its audio was not intelligible through the CrispASR build (0 to 7 percent of the words read back)"
+languages = ["en"]
+language_mode = "english_only"
+voices = []
+devices = ["cpu", "gpu"]
+cpu_rtf = 0.42
+gpu_rtf = 0.28
+code_license = "MIT"
+weights_license = "CC-BY-4.0 (gated)"
+commercial = "yes"
+tested = "2026-11-28"
+intelligible = false
+excluded = true
+[[models.pocket-tts.files]]
+name = "none"
+url = ""
+sha256 = ""
+size = 0

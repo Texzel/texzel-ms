@@ -1,0 +1,45 @@
+# A sample overlay folder (scripts/overlay.py): what a machine adds to the public stack without editing it. The tests use it, and it
+# is the example the README points at. Point a stack at it with `overlay = "<this folder>"` in stack.local.toml, or STACK_OVERLAY.
+
+[stack]
+host = "10.0.0.5"
+profile = "12gb-sample"
+
+# The machine's own files under the stack root, and the folders it keeps there outside git.
+[root]
+links = { "templates/sample-chat" = "templates/sample-chat" }
+exclude = ["services/imagegen/"]
+
+# An outside image renderer holds the card while it renders (scripts/render_lease.py).
+[hooks]
+busy = ["render_lease"]
+dashboard = ["sample_panels"]
+
+# A batch job that takes the whole card (gpu_lease.py whole-card kind).
+[leases.batch]
+holds = "a batch job holds the GPU lease"
+label = "batch job"
+say = "A batch job holds the card"
+max_idle_s = 600.0
+max_total_s = 3600.0
+
+[services.imagegen-ui]
+description = "Sample image renderer web page"
+dir = "services/imagegen"
+exec = "{svc:imagegen-ui}/serve.sh"
+port = 8188
+health_tcp = true
+
+[check]
+extra_units = ["render-bot.service"]
+
+[[containers]]
+name = "sample-app-1"
+project = "~/projects/sample-app"
+service = "app"
+
+[texzel]
+prefix = "lab"
+
+[texzel.endpoints]
+enhance = { protocol = "enhance", service = "llama-swap", path = "/upstream/enhance", model = "sample-enhancer" }

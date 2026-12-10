@@ -1,0 +1,28 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # bin/stack needs tomllib (Python 3.11 or newer).
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install the test tools
+        # The CPU tests of the services import these. The GPU parts are never needed: no test loads a model.
+        run: python -m pip install --quiet pytest pyyaml numpy
+      - name: Run the CI steps
+        env:
+          PYTHON: python
+        run: bash tools/ci.sh

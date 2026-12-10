@@ -1,0 +1,151 @@
+# Template: rendered by `stack install` into generated/. Edit here, not in generated/. An overlay adds its own macros, models and
+# groups with <overlay>/llama-swap/llama-swap.yaml (scripts/swapmerge.py): keep this layout (two space entries, one key per line).
+# llama-swap: the one model manager (port 8090). Speech (the `auto` router API in front of CrispASR), Gemma text, speaker turns,
+# embeddings and rerank, all behind one port.
+# VRAM rules (measured on an RTX 3060, 12 GB): every GPU model starts behind scripts/gpu-guard.sh with its own MB budget
+# (profiles/budgets.toml), which waits for idle models to unload and refuses when the card is too full. The groups below say what
+# may stay resident together.
+healthCheckTimeout: 240
+logLevel: info
+# Dashboard history: keep sampling the GPU while no model is loaded, so charts have no idle gaps, and keep the per-request activity
+# log in SQLite so it survives a llama-swap restart.
+performance:
+  disableIdlePause: true
+store:
+  path: {root}/logs/llama-swap-activity.db
+
+macros:
+  crisp: {engine:crispasr} --server --host 127.0.0.1 --port ${PORT}
+  crisp-topk: {engine:crispasr-topk} --server --host 127.0.0.1 --port ${PORT}
+  # llama.cpp b12855 + PR #33256, built from source for this machine's backend (engine llama-b12855, scripts/build-llama)
+  llm: {engine:llama-b12855} --host 127.0.0.1 --port ${PORT} -ngl 99 -c 16384 -fa on --jinja --reasoning off
+
+# ttl: idle seconds before unloading. Cold reload measured on an RTX 3060: speech ~9 s, text LLM (gemma4-e4b) ~10 s (the first
+# request after idle pays this once).
+models:
+  # ---------- Language router: English -> cohere, everything else -> omniasr ----------
+  "auto":
+    cmd: /usr/bin/env ROUTER_STAGED=1 {svc:router}/run.sh --port ${PORT}
+    ttl: 300
+
+  # ---------- ASR (OpenAI /v1/audio/transcriptions, whisper.cpp /inference) ----------
+  "cohere":
+    cmd: {root}/scripts/gpu-guard.sh 1950 -- ${crisp} -m {model:cohere-transcribe-2}
+    ttl: 300
+  "omniasr":   # Tamil/Sinhala. CTC 3B v2 Q4_K (converted 2026-11-19 from iljab/omniASR-CTC-3B-v2; beat 1B on real ta/si audio). pcs = multilingual punctuation+case; CrispASR's default
+               # auto-punct (FireRedPunc, Chinese) strips spaces in ta/si and appends 。
+    cmd: {root}/scripts/gpu-guard.sh 2800 -- ${crisp-topk} -m {model:omniasr-3b} --punc-model pcs
+    ttl: 300
+
+  # ---------- Speech detection (services/preprocess, Silero VAD and YAMNet on the CPU) ----------
+  # POST /upstream/preprocess/v1/preprocess, body = multipart `file` (16 kHz WAV). Answers speech regions, sound labels and SNR.
+  # CPU only, so no gpu-guard; the process exits after ttl.
+  "preprocess":
+    cmd: {svc:preprocess}/run.sh --port ${PORT}
+    checkEndpoint: /health
+    ttl: 300
+
+  # ---------- OPTIONAL English speech on the CPU (services/parakeet, Parakeet TDT 0.6B v2 int8 through sherpa-onnx) ----------
+  # Used only when the router runs with PROFILE=cpu-english (add it to the `auto` command above). CPU only: no gpu-guard, no
+  # VRAM, and it is in the persistent `cpu` group, so it never takes the GPU. Needs `stack fetch parakeet-tdt-v2-int8` (CC BY 4.0,
+  # credit required, see CREDITS.md). Idle, the process exits after ttl.
+  "parakeet":
+    cmd: {svc:parakeet}/run.sh --port ${PORT}
+    checkEndpoint: /health
+    ttl: 300
+
+  # ---------- OPTIONAL Parakeet on the GPU (the same service, sherpa-onnx CUDA provider, venv services/parakeet/.venv-gpu) ----------
+  # The GPU twin of "parakeet": behind gpu-guard and in the `asr` stage group, so it takes its turn on the card like cohere and omniasr.
+  # The router chooses it with PARAKEET_DEVICE=auto|gpu (or a request's device field); `auto` goes here only when the card has room,
+  # and a failure here is retried on "parakeet" (CPU). CUDA only. 1500 MiB is measured (a 30 s piece peaks at 1.2 GB,
+  # profiles/budgets.toml): keep it equal to PARAKEET_GPU_MB of the router. Needs the same model files as "parakeet".
+  "parakeet-gpu":
+    cmd: {root}/scripts/gpu-guard.sh 1500 -- {svc:parakeet-gpu}/run-gpu.sh --port ${PORT}
+    checkEndpoint: /health
+    ttl: 300
+
+  # ---------- Text to speech (services/tts): the OpenAI shaped /v1/audio/speech, the catalog, download on pick ----------
+  # `tts` is the front: CPU models (Piper lessac, the fallback voice), the catalog, downloads, and the choice rule. Persistent `cpu`
+  # group, no VRAM. `tts-gpu` runs the GPU models (Kokoro 82M, 888 MiB measured). It is a member of the exclusive `voice` group, so it
+  # loads only through the front, and the front asks for it only while a voice lease is held (services/tts/tts.py `choose`). Reach
+  # them at /upstream/tts/v1/audio/speech and /upstream/tts/health.
+  "tts":
+    cmd: /usr/bin/env TTS_ROLE=front CRISPASR_BIN={engine:crispasr} {svc:tts}/run.sh --port ${PORT}
+    checkEndpoint: /health
+    ttl: 300
+  "tts-gpu":
+    cmd: {root}/scripts/gpu-guard.sh 1000 -- /usr/bin/env TTS_ROLE=gpu CRISPASR_BIN={engine:crispasr} {svc:tts}/run.sh --port ${PORT}
+    checkEndpoint: /health
+    ttl: 120
+
+  # ---------- The voice group: the models of a voice conversation, loaded together under a GPU lease ----------
+  # The same files and flags as the staged entries, under their own ids, in the exclusive `voice` group: loading one unloads the asr and
+  # text groups. Never start them without a lease (scripts/gpu_lease.py, the router's POST /upstream/auto/v1/lease,
+  # docs/VOICE-LEASE.md). Measured on an RTX 3060: all five resident peak 9.8 GB, one language set 7.3 GB.
+  "cohere-voice":
+    cmd: {root}/scripts/gpu-guard.sh 1950 -- ${crisp} -m {model:cohere-transcribe-2}
+    ttl: 300
+  "omniasr-voice":
+    cmd: {root}/scripts/gpu-guard.sh 2800 -- ${crisp-topk} -m {model:omniasr-3b} --punc-model pcs
+    ttl: 300
+  "gemma4-e4b-voice":
+    cmd: {root}/scripts/gpu-guard.sh 3350 -- ${llm} -m {model:gemma4-e4b}
+    ttl: 300
+  "bge-m3-voice":
+    cmd: {root}/scripts/gpu-guard.sh 900 -- {engine:llama-b12855} --host 127.0.0.1 --port ${PORT} -ngl 99 -m {model:bge-m3} --embedding --pooling cls -c 8192 -b 8192 -ub 8192
+    ttl: 300
+
+  # ---------- Speaker turns (services/speakers, pyannote community-1, one job at a time) ----------
+  # Reached through the router: POST /upstream/auto/v1/speakers. Needs HF_TOKEN in services/speakers/speakers.env.
+  "speakers":
+    cmd: {root}/scripts/gpu-guard.sh 1000 -- /usr/bin/env SPEAKER_EMBEDDING_BATCH=8 {svc:speakers}/run.sh --port ${PORT}
+    checkEndpoint: /health
+    ttl: 120
+
+  # ---------- One LLM for every text job (OpenAI /v1/chat/completions) ----------
+  # Gemma 4 E4B QAT beat Qwen3.5 4B on cleanup, agent, translation, chat and meeting notes and is faster. The old ids stay as aliases
+  # so app settings keep working.
+  "gemma4-e4b":
+    aliases: ["cleanup-qwen35-4b", "translate-gemma4-e4b", "notes-gemma4-e4b"]
+    cmd: {root}/scripts/gpu-guard.sh 3350 -- ${llm} -m {model:gemma4-e4b}
+    ttl: 300
+
+  # ---------- Embeddings for search (OpenAI /v1/embeddings) ----------
+  # bge-m3: 100+ languages incl. Tamil and Sinhala, 1024 dims, CLS pooling. ~0.7 GB VRAM.
+  "bge-m3":
+    cmd: {root}/scripts/gpu-guard.sh 900 -- {engine:llama-b12855} --host 127.0.0.1 --port ${PORT} -ngl 99 -m {model:bge-m3} --embedding --pooling cls -c 8192 -b 8192 -ub 8192
+    ttl: 300
+
+  "bge-reranker":
+    cmd: {root}/scripts/gpu-guard.sh 900 -- {engine:llama-b12855} --host 127.0.0.1 --port ${PORT} -ngl 99 -m {model:bge-reranker} --reranking -c 8192 -b 8192 -ub 8192
+    ttl: 300
+
+groups:
+  # STAGED layout: one stage on the card at a time (the ASR pair, then pyannote, then the text group, then any stage an overlay adds).
+  # Every group is exclusive, so loading a member unloads the others (llama-swap waits for requests in flight first). The router
+  # (`auto`) and the CPU speech map (`preprocess`) are in a persistent group so a swap never stops the process that is driving the
+  # job: that would deadlock, since the router's own request is in flight. Needs ROUTER_STAGED=1 in the router's environment (set on
+  # the `auto` command above) so it warms one stage at a time instead of all at once.
+  "cpu":
+    swap: false
+    exclusive: false
+    persistent: true
+    members: ["auto", "preprocess", "parakeet", "tts"]
+  "asr":
+    swap: false
+    exclusive: true
+    members: ["cohere", "omniasr", "parakeet-gpu"]
+  "speakers":
+    swap: true
+    exclusive: true
+    members: ["speakers"]
+  "text":
+    swap: false
+    exclusive: true
+    members: ["gemma4-e4b", "bge-m3", "bge-reranker"]
+  # voice: the GPU models of a voice conversation. Exclusive, so loading a member unloads the asr and text groups. Nothing may load it
+  # without a lease (docs/VOICE-LEASE.md).
+  "voice":
+    swap: false
+    exclusive: true
+    members: ["tts-gpu", "cohere-voice", "omniasr-voice", "gemma4-e4b-voice", "bge-m3-voice"]

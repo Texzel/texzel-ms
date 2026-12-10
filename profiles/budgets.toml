@@ -1,0 +1,84 @@
+# The card each model needs, in MiB, from measurements on the RTX 3060 12 GB (docs/OOM-LADDER.md, "Budgets from the measurements").
+# Two numbers per model:
+#   need_mb   the start condition: gpu-guard.sh waits for this much free VRAM and refuses to start the model when it does not come. It is
+#             the measured peak while the model works plus a margin of about 5 percent. A guard number above the real use makes a set
+#             that fits get refused (Gemma 4 E2B behind 3,500 was refused on a card that had room, 2026-11-28); a number below it lets the
+#             model start and run out of memory in the middle of a job.
+#   peak_mb   the measured peak with the model busy (the lease adds these up to see whether a voice set fits, scripts/gpu_lease.py).
+# `resident_mb` is the figure right after the load, with nothing running. [S] = measured by a nvidia-smi sampler on the box, [D] = from
+# docs/plan-hardware-profiles.md (9.4, 9.5) and runbook 11.x, [T] = measured 2026-11-28 in the voice set test of this repo.
+# WP-HP1 (profile files) takes each profile's guard numbers from here. tests/test_budgets.py keeps this file, the template and the ladder equal.
+
+[models."cohere2-q4k5"]         # Balanced and Full since 2026-12-09: cohere-transcribe-2-q4_k-down-q5_k (Cohere Transcribe 2.0)
+resident_mb = 1550              # [S] nvidia-smi per process after two routed chunks, 2026-12-09 (v1 Q8: 2,530)
+peak_mb = 1860                  # [S] asr_bench peak over 200 public clips (the same sampler gave cohere-q8 2,876)
+need_mb = 1950
+
+[models."cohere-q8"]            # the rollback until 2026-12-16 (cohere-transcribe-q8_0, Cohere Transcribe 1)
+resident_mb = 2530              # [T] with the context; 2,456 [D] without a decode
+peak_mb = 2654                  # [D]
+need_mb = 2800
+
+[models."cohere-q6k"]           # Compact and Small: cohere-transcribe-q6_k (English quality not scored)
+resident_mb = 2172              # [D]
+peak_mb = 2350                  # [D] estimated from the Q8 growth
+need_mb = 2500
+
+[models."omniasr-3b-q4"]        # Balanced and Full
+resident_mb = 2253              # [D]
+peak_mb = 2726                  # [D]
+need_mb = 2800
+
+[models."omniasr-1b-q8"]        # Compact and Small, and the smaller model of rung 2 on Balanced
+resident_mb = 2072              # [D]
+peak_mb = 2250                  # [D] estimated
+need_mb = 2300
+
+[models."gemma4-e4b"]           # QAT Q4, -c 16384
+resident_mb = 3128              # [T]
+peak_mb = 3200                  # [D]
+need_mb = 3350                  # was 3500
+
+[models."gemma4-e2b"]           # QAT Q4, -c 8192 (Compact, Small, the smaller voice model)
+resident_mb = 1580              # [T] 1,588 [D]
+peak_mb = 1600
+need_mb = 2000                  # was 3500 in the test profiles: refused a set that fits
+
+[models."bge-m3"]               # Q8, -c 8192 -b 8192 -ub 8192, on the card on Balanced; on the processor on Compact and below
+resident_mb = 844               # [T]
+peak_mb = 850
+need_mb = 900
+
+[models."speakers"]             # pyannote community-1, embedding batch 8 with empty_cache
+resident_mb = 765               # [D]
+peak_mb = 765
+need_mb = 1000                  # was 1500
+
+[models."parakeet-gpu"]         # sherpa-onnx CUDA, pieces of at most 30 s
+resident_mb = 1200              # [D] peak for a 30 s piece
+peak_mb = 1200
+need_mb = 1500                  # was 2000
+
+[models."kokoro-82m"]           # the warm crispasr server of services/tts
+resident_mb = 816               # [T] 712 to 888 [D]
+peak_mb = 888
+need_mb = 1000                  # was 1200
+
+# What the voice lease asks the card for (scripts/gpu_lease.py VOICE_PEAK_MB), one number per llama-swap id of the voice group.
+[voice_peak_mb]
+"cohere-voice" = 1860
+"omniasr-voice" = 2726
+"gemma4-e4b-voice" = 3200
+"gemma4-e2b-voice" = 1600
+"bge-m3-voice" = 850
+"tts-gpu" = 888
+
+# The guard numbers of a profile, by llama-swap model. A profile that uses a model takes need_mb from [models.<name>] above.
+[profiles.balanced]             # 8 GB: Cohere 2 Q4_K/Q5_K, omniASR 3B Q4 (1B as rung 2), Gemma 4 E4B, bge-m3 on the card
+models = ["cohere2-q4k5", "omniasr-3b-q4", "omniasr-1b-q8", "gemma4-e4b", "bge-m3", "speakers", "parakeet-gpu", "kokoro-82m"]
+
+[profiles.compact]              # 6 GB: Cohere Q6_K, omniASR 1B Q8, Gemma 4 E2B, bge-m3 on the processor, Piper on the processor
+models = ["cohere-q6k", "omniasr-1b-q8", "gemma4-e2b", "speakers", "parakeet-gpu"]
+
+[profiles.small]                # 4 GB: memos and long jobs, no Voice Ask
+models = ["cohere-q6k", "omniasr-1b-q8", "gemma4-e2b", "speakers"]

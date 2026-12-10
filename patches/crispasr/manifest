@@ -1,0 +1,9 @@
+# Patches for CrispASR, applied to its source by scripts/apply-patches (scripts/build-crispasr runs it). Written against v0.8.54.
+# 0001: opt-in compact CTC logits. POST /inference or /v1/audio/transcriptions with return_logits=true and logits_format=topk
+# (logits_k, default 64) returns, instead of every logit of every frame as JSON numbers (about 60 MB for 12 s), the k best pieces per frame
+# as log probabilities, packed and base64 (about 0.4 MB). Without logits_format the reply is byte for byte what it was.
+# GET /health also lists "features": ["logits_topk"], which is how the router tells that the engine has it.
+# The probe is the form field the patch adds: when upstream's server has "logits_format" the patch is reported as unneeded.
+revision=6221fbb79532be2e5a1ad6fde641ce5037971cf1
+tag=v0.8.54
+patch=0001-compact-topk-logits.patch|examples/cli/crispasr_server.cpp|logits_format

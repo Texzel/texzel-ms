@@ -1,0 +1,56 @@
+#!/bin/sh
+# Builds llama.cpp from source with the patches in patches/llama.cpp. `bin/stack fetch llama-b12855` runs it from the checkout.
+#
+#   scripts/build-llama [CHECKOUT [EXTRA_PATCH_DIR...]]
+#
+# CHECKOUT defaults to the current folder. The patches are applied first (scripts/apply-patches: a conflict stops the build, a
+# patch that upstream already has is reported as unneeded). Each EXTRA_PATCH_DIR is applied after patches/llama.cpp, in the order
+# given. Output: CHECKOUT/build-<backend>/bin/llama-server (and the other tools).
+#
+# The backend comes from STACK_BACKEND (bin/stack sets it from settings.toml; default cuda):
+#   cuda    GGML_CUDA, for CUDA_ARCH (default 86-real, an RTX 30 series card). Needs the CUDA toolkit (nvcc 12 or 13). nvcc
+#           refuses host compilers newer than it knows; name an older one with CUDAHOSTCXX (default /usr/bin/g++-15 when it exists).
+#   rocm    GGML_HIP, for AMDGPU_TARGETS (for example gfx1100). Needs ROCm (hipcc). Untested.
+#   vulkan  GGML_VULKAN. Needs the Vulkan headers and glslc. Untested.
+#   sycl    GGML_SYCL with the oneAPI compilers (source setvars.sh first). Untested.
+#   cpu     no GPU backend.
+# The build is static (no ggml backend libraries to bundle, no LD_LIBRARY_PATH in the llama-swap macro) and for the machine it is
+# built on (GGML_NATIVE). BUILD_JOBS limits the parallel compile jobs (default: all cores).
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+src=$(cd "${1:-.}" && pwd)
+if [ "$#" -gt 0 ]; then shift; fi
+backend="${STACK_BACKEND:-cuda}"
+[ -f "$src/CMakeLists.txt" ] && [ -d "$src/ggml" ] || { echo "build-llama: $src is not a llama.cpp checkout" >&2; exit 2; }
+case "$backend" in
+  cuda)
+    command -v nvcc >/dev/null || { echo "build-llama: nvcc not found; install the CUDA toolkit (or put its bin folder on PATH)" >&2; exit 2; }
+    [ -x /usr/bin/g++-15 ] && export CUDAHOSTCXX="${CUDAHOSTCXX:-/usr/bin/g++-15}"
+    flags="-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH:-86-real}" ;;
+  rocm)
+    command -v hipcc >/dev/null || { echo "build-llama: hipcc not found; install ROCm" >&2; exit 2; }
+    flags="-DGGML_HIP=ON ${AMDGPU_TARGETS:+-DAMDGPU_TARGETS=$AMDGPU_TARGETS}" ;;
+  vulkan)
+    command -v glslc >/dev/null || { echo "build-llama: glslc not found; install the Vulkan SDK or your distribution's shaderc" >&2; exit 2; }
+    flags="-DGGML_VULKAN=ON" ;;
+  sycl)
+    command -v icx >/dev/null || { echo "build-llama: icx not found; source oneAPI's setvars.sh first" >&2; exit 2; }
+    flags="-DGGML_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx" ;;
+  cpu) flags="" ;;
+  *) echo "build-llama: unknown backend $backend (cuda, rocm, vulkan, sycl, cpu)" >&2; exit 2 ;;
+esac
+"$here/apply-patches" "$here/../patches/llama.cpp" "$src"
+for extra in "$@"; do
+    "$here/apply-patches" "$extra" "$src"
+done
+gen=""
+command -v ninja >/dev/null && gen="-G Ninja"
+launcher=""
+command -v ccache >/dev/null && launcher="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache"
+out="$src/build-$backend"
+# shellcheck disable=SC2086
+cmake -S "$src" -B "$out" $gen $launcher -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=ON \
+    $flags -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF
+cmake --build "$out" --target llama-server llama-cli llama-bench llama-gguf-split llama-quantize llama-mtmd-cli -j "${BUILD_JOBS:-$(nproc)}"
+"$out/bin/llama-server" --version
+echo "built: $out/bin/llama-server"

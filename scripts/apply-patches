@@ -1,0 +1,54 @@
+#!/bin/sh
+# Applies the patches of one engine to its source checkout, idempotently (WP-A2c). Same scheme as texzel-firmware's tools/apply_patches.
+#
+#   scripts/apply-patches <patch dir> <checkout>      for example: scripts/apply-patches patches/crispasr ~/stack/engines/crispasr-src/v0.8.54
+#
+# <patch dir>/manifest says which upstream revision the patches were written against and lists them:
+#   revision=<sha>        the upstream commit (a different one only warns: the checks below decide)
+#   patch=<file>|<file the patch changes>|<probe>
+#       probe is a string that is in that file only when upstream has the option itself (for CrispASR: "logits_format", the form
+#       field the patch adds). It is what tells "upstream added the same option" from "the patch no longer fits".
+#
+# For each patch, in this order:
+#   git apply --reverse --check passes   already applied, skipped
+#   git apply --check passes             applied
+#   the probe is in the file             UNNEEDED: upstream has the option; nothing is applied; use upstream's, drop the patch
+#   otherwise                            FAILS loudly (exit 1): the source changed under the patch, rework it
+# Exit status is 1 when any patch failed, 2 for a bad manifest or a missing checkout, else 0.
+set -u
+dir="${1:-}"
+repo="${2:-}"
+if [ -z "$dir" ] || [ ! -f "$dir/manifest" ]; then
+    echo "apply-patches: no $dir/manifest" >&2
+    exit 2
+fi
+if [ -z "$repo" ] || [ ! -e "$repo/.git" ]; then
+    echo "apply-patches: ${repo:-<no checkout given>} is not a git checkout" >&2
+    exit 2
+fi
+want=$(sed -n 's/^revision=//p' "$dir/manifest")
+have=$(git -C "$repo" rev-parse HEAD 2>/dev/null)
+if [ -n "$want" ] && [ "$have" != "$want" ]; then
+    echo "note: the checkout is at ${have:-unknown}, the patches were written against $want"
+fi
+failed=0
+while IFS="|" read -r name file probe; do
+    case "$name" in patch=*) name="${name#patch=}" ;; *) continue ;; esac
+    p="$dir/$name"
+    if [ ! -f "$p" ]; then
+        echo "FAIL $name: the patch file is missing"
+        failed=1
+    elif git -C "$repo" apply --reverse --check "$p" >/dev/null 2>&1; then
+        echo "already applied: $name"
+    elif git -C "$repo" apply --check "$p" >/dev/null 2>&1; then
+        git -C "$repo" apply "$p" && echo "applied: $name"
+    elif [ -n "$probe" ] && [ -f "$repo/$file" ] && grep -qF -- "$probe" "$repo/$file"; then
+        echo "UNNEEDED: $name. $file already has: $probe"
+        echo "  upstream added the option itself; nothing is applied. Use upstream's option and drop this patch (see docs/SETUP.md)."
+    else
+        echo "FAIL $name: it neither applies nor is applied, and upstream does not have the option. The source changed under the patch: rework it."
+        failed=1
+    fi
+done <"$dir/manifest"
+[ "$failed" = 1 ] && exit 1
+exit 0

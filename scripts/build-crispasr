@@ -1,0 +1,48 @@
+#!/bin/sh
+# Builds CrispASR from source. `bin/stack fetch crispasr-topk` (and `stack fetch crispasr` on a backend other than cuda) runs it
+# from the checkout.
+#
+#   scripts/build-crispasr [--cpu] [--no-patches] [CHECKOUT]
+#
+# CHECKOUT defaults to the current folder. The patches of patches/crispasr are applied first unless --no-patches is given
+# (scripts/apply-patches: a conflict stops the build, an option upstream already has is reported as unneeded and the build goes on
+# without it). Output: CHECKOUT/build-<backend>/bin/crispasr.
+#
+# The backend comes from STACK_BACKEND (bin/stack sets it; default cuda); --cpu means STACK_BACKEND=cpu (the laptop test build).
+#   cuda    GGML_CUDA for CUDA_ARCH (default 86-real). Needs the CUDA toolkit (12 or 13). nvcc only accepts the host compilers its
+#           release knows (CUDA 13.2 stops on gcc 16); name an older one with CUDAHOSTCXX, which cmake reads by itself.
+#   rocm    GGML_HIP (AMDGPU_TARGETS). Untested.
+#   vulkan  GGML_VULKAN. Untested.
+#   sycl    GGML_SYCL with the oneAPI compilers. Untested.
+#   cpu     no GPU backend.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+backend="${STACK_BACKEND:-cuda}"
+patches=1
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --cpu) backend=cpu; shift ;;
+        --no-patches) patches=0; shift ;;
+        *) break ;;
+    esac
+done
+src=$(cd "${1:-.}" && pwd)
+[ -f "$src/CMakeLists.txt" ] || { echo "build-crispasr: $src is not a CrispASR checkout" >&2; exit 2; }
+[ "$patches" = 1 ] && "$here/apply-patches" "$here/../patches/crispasr" "$src"
+case "$backend" in
+    cuda)
+        command -v nvcc >/dev/null || { echo "build-crispasr: nvcc not found; install the CUDA toolkit (or put its bin folder on PATH)" >&2; exit 2; }
+        flags="-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH:-86-real}" ;;
+    rocm) flags="-DGGML_HIP=ON ${AMDGPU_TARGETS:+-DAMDGPU_TARGETS=$AMDGPU_TARGETS}" ;;
+    vulkan) flags="-DGGML_VULKAN=ON" ;;
+    sycl) flags="-DGGML_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx" ;;
+    cpu) flags="-DGGML_CUDA=OFF" ;;
+    *) echo "build-crispasr: unknown backend $backend (cuda, rocm, vulkan, sycl, cpu)" >&2; exit 2 ;;
+esac
+out="$src/build-$backend"
+# A static build: one binary, no ggml backend libraries to bundle. The server is part of the CLI (crispasr --server).
+# shellcheck disable=SC2086
+cmake -S "$src" -B "$out" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=ON $flags \
+    -DCRISPASR_BUILD_TESTS=OFF -DCRISPASR_BUILD_EXAMPLES=ON
+cmake --build "$out" --target crispasr-cli -j "$(nproc)"
+echo "built: $out/bin/crispasr"

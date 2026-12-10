@@ -1,0 +1,12 @@
+texzel-ms
+Copyright (c) 2026 Sajid Ahamed
+
+texzel-ms is free software under the Apache License, Version 2.0. The full text is in LICENSE.
+
+It ships no model weights and no engine binaries. The models and tools it downloads or builds have their own licences, listed in
+CREDITS.md. One optional model (the MMS aligner) is for non-commercial use only, and one (Parakeet TDT 0.6B v2) requires a credit.
+
+licenses/yamnet/ holds the licence and notice of Google's YAMNet model, which the stack downloads.
+services/dashboard/static/fonts/ holds JetBrains Mono under the SIL Open Font License 1.1 (jetbrains-mono-OFL.txt).
+
+The name Texzel and the logo are not open licensed. Do not use them to name a product or a fork.

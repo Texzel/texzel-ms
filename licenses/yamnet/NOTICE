@@ -1,0 +1,18 @@
+YAMNet sound tagger (models/speech/yamnet.onnx and yamnet_class_map.csv)
+
+The YAMNet model and its weights are copyright Google LLC and are licensed under the Apache License, Version 2.0
+(the LICENSE file next to this one, taken from tensorflow/models at commit c14bf9ad91962cf189f9f58db2132c06247fcd53,
+which covers /research/audioset/yamnet).
+
+Origin of the model: Google's release "google/yamnet/1" (TF Hub, now Kaggle Models) and the code in
+https://github.com/tensorflow/models/tree/master/research/audioset/yamnet.
+
+yamnet.onnx is a tf2onnx conversion of that release (input `waveform`, float32, 16 kHz mono; output 0 `scores`,
+[frames, 521]), fetched from https://huggingface.co/jafet21/yamnetonnx. On 2026-11-24 it was checked against Google's
+SavedModel from the Kaggle release on the same 16 kHz clips (speech, music, silence, noise and real world recordings):
+the per frame scores differ by at most 2.2e-5, and the top 5 classes are the same (apart from exact ties at 0.0 on
+digital silence). The conversion is a derivative work under the same Apache 2.0 licence. No modification was made
+by this stack.
+
+yamnet_class_map.csv is Google's file from the same commit. The class names come from the AudioSet ontology
+(https://research.google.com/audioset/ontology/), which is licensed under CC BY-SA 4.0.

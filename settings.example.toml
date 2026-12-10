@@ -1,0 +1,23 @@
+# Local settings for this machine. Copy to settings.toml (the stack does it for you when you run
+# `stack asr-mode` or `stack asr-refresh-at`). settings.toml is not in git, so `stack update` never overwrites it.
+# Changes take effect within a few seconds. No restart and no reinstall.
+
+# on-demand: no preload. A model loads on the first request and unloads by its ttl (about 5 minutes). This is the default.
+# always-on: asr-preload keeps the ASR pair (omniasr, cohere) loaded whenever the GPU is idle.
+asr_mode = "on-demand"
+
+# Only used in always-on mode. Every night, at asr_refresh_at (local time), the ASR pair is unloaded and loaded again,
+# so a slow leak cannot build up. It waits while a busy hook says the card is in use, a lease is held or the router has a job,
+# and tries again until asr_refresh_until. If it never gets a free card, it skips that night and logs why.
+asr_refresh_at = "03:30"
+asr_refresh_until = "05:00"
+
+# The languages you speak (codes or script names). Used for whole recordings that name no `languages` of their own.
+# Speech in a script that only resembles one of these (Malayalam, Telugu or Kannada next to Tamil) is read again with your
+# scripts allowed, so Tamil is no longer written in Malayalam letters. Add "ml" to allow Malayalam. Empty or missing: no change.
+languages = "ta,si,en"
+
+# The GPU backend: cuda, rocm, vulkan, sycl, cpu, or auto (the default). auto looks for nvidia-smi, then rocm-smi or amd-smi, then
+# xpu-smi or sycl-ls, then vulkaninfo, else cpu. It picks the engine builds, the PyTorch wheels and the memory query (scripts/gpu.py).
+# Only cuda is tested (an RTX 3060). Run `bin/stack install` and `bin/stack fetch` again after a change. See docs/BACKENDS.md.
+backend = "auto"

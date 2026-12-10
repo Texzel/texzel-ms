@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Stack dashboard</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="/fonts/jetbrains-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/jetbrains-mono-700.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/plugins.css">
+</head>
+<body>
+<div class="app">
+  <aside class="side" id="side" aria-label="Sections">
+    <div class="brand"><h1>stack</h1><span class="host" id="host"></span></div>
+    <nav class="nav" id="nav"></nav>
+    <div class="sfoot" id="sfoot"></div>
+  </aside>
+  <div class="main">
+    <header class="top">
+      <div class="bar">
+        <h2 class="title" id="title">Overview</h2>
+        <p class="health" id="health" role="status" aria-live="polite">Reading the stack</p>
+        <div class="stateword" id="stateword"></div>
+        <div class="fresh" id="fresh"><i class="tick" id="tick"></i><span id="fresh-text">Connecting</span></div>
+        <div class="range" id="range" role="group" aria-label="Time range"></div>
+      </div>
+    </header>
+    <nav class="tabbar" id="tabbar" aria-label="Sections"></nav>
+    <div class="alertband" id="alert" hidden></div>
+    <div class="lostbar" id="lost" role="alert" hidden></div>
+    <div class="sr" id="announce" role="status" aria-live="polite"></div>
+    <main id="panel" tabindex="-1"></main>
+    <footer class="foot" id="foot"></footer>
+  </div>
+</div>
+<nav class="bottom" id="bottom" aria-label="Sections"></nav>
+<div class="scrim" id="scrim" hidden></div>
+<aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" hidden></aside>
+<svg class="defs" width="0" height="0" aria-hidden="true"><defs>
+  <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="2" height="6" fill="#0b0c0e" fill-opacity=".55"/></pattern>
+</defs></svg>
+<dialog id="confirm" aria-labelledby="confirm-title">
+  <form method="dialog" id="confirm-form">
+    <h2 id="confirm-title"></h2>
+    <p class="note" id="confirm-note"></p>
+    <p class="cmd-label">This runs</p>
+    <pre class="cmd" id="confirm-cmd"></pre>
+    <label class="field" id="confirm-token-field">Token from the dashboard log
+      <input type="password" id="confirm-token" autocomplete="off" spellcheck="false">
+    </label>
+    <pre class="result" id="confirm-result" hidden></pre>
+    <div class="actions">
+      <button type="button" class="btn" id="confirm-cancel">Cancel</button>
+      <button type="submit" class="btn primary" id="confirm-ok">Confirm</button>
+    </div>
+  </form>
+</dialog>
+<script src="/plugins.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,205 @@
+diff --git a/examples/cli/crispasr_output.cpp b/examples/cli/crispasr_output.cpp
+index e22af75..78e974f 100644
+--- a/examples/cli/crispasr_output.cpp
++++ b/examples/cli/crispasr_output.cpp
+@@ -878,6 +878,81 @@ std::string crispasr_ctc_logits_to_json(const crispasr_ctc_logits& logits) {
+     return js.str();
+ }
+ 
++#include <algorithm>
++#include <numeric>
++
++std::string crispasr_ctc_logits_to_topk_json(const crispasr_ctc_logits& logits, int k) {
++    const int T = logits.n_frames, V = logits.n_vocab;
++    if (T <= 0 || V <= 0 || logits.data.size() < (size_t)T * V)
++        return "{}";
++    k = std::max(1, std::min(k, V));
++    const uint32_t stride = (uint32_t)k * 8;
++    const bool log_probs = logits.normalization == "log_probs";
++    std::string bin(24 + (size_t)T * stride, '\0');
++    auto put32 = [&](size_t at, uint32_t v) {
++        for (int b = 0; b < 4; b++)
++            bin[at + b] = (char)((v >> (8 * b)) & 0xff);
++    };
++    memcpy(&bin[0], "CTK1", 4);
++    put32(4, (uint32_t)T);
++    put32(8, (uint32_t)V);
++    put32(12, (uint32_t)k);
++    put32(16, stride);
++    put32(20, 0);
++    std::vector<int> idx((size_t)V);
++    for (int t = 0; t < T; t++) {
++        const float* row = &logits.data[(size_t)t * V];
++        float shift = 0.0f; // log sum exp of the row, so the values written are log probabilities
++        if (!log_probs) {
++            float top = row[0];
++            for (int v = 1; v < V; v++)
++                top = std::max(top, row[v]);
++            double sum = 0.0;
++            for (int v = 0; v < V; v++)
++                sum += std::exp((double)row[v] - top);
++            shift = (float)(top + std::log(sum));
++        }
++        std::iota(idx.begin(), idx.end(), 0);
++        auto better = [&](int a, int b) { return row[a] > row[b] || (row[a] == row[b] && a < b); };
++        std::nth_element(idx.begin(), idx.begin() + (k - 1), idx.end(), better);
++        std::sort(idx.begin(), idx.begin() + k, better);
++        const size_t at = 24 + (size_t)t * stride;
++        for (int j = 0; j < k; j++) {
++            const float lp = row[idx[j]] - shift;
++            uint32_t bits;
++            memcpy(&bits, &lp, 4);
++            put32(at + (size_t)j * 4, (uint32_t)idx[j]);
++            put32(at + (size_t)k * 4 + (size_t)j * 4, bits);
++        }
++    }
++    static const char* b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++    std::string enc;
++    enc.reserve((bin.size() + 2) / 3 * 4);
++    for (size_t i = 0; i < bin.size(); i += 3) {
++        const uint32_t n = ((uint32_t)(uint8_t)bin[i] << 16) | (i + 1 < bin.size() ? (uint32_t)(uint8_t)bin[i + 1] << 8 : 0) |
++                           (i + 2 < bin.size() ? (uint32_t)(uint8_t)bin[i + 2] : 0);
++        enc += b64[(n >> 18) & 63];
++        enc += b64[(n >> 12) & 63];
++        enc += i + 1 < bin.size() ? b64[(n >> 6) & 63] : '=';
++        enc += i + 2 < bin.size() ? b64[n & 63] : '=';
++    }
++    std::ostringstream js;
++    js << "{\"format\":\"topk\",\"encoding\":\"base64\",\"layout\":\"frame_major\",";
++    js << "\"n_frames\":" << T << ",\"n_vocab\":" << V << ",\"k\":" << k << ",\"stride\":" << stride << ",";
++    js << "\"normalization\":\"log_probs\",";
++    if (!logits.vocab.empty()) {
++        js << "\"vocab\":[";
++        for (size_t i = 0; i < logits.vocab.size(); i++) {
++            if (i)
++                js << ",";
++            js << "\"" << json_escape(logits.vocab[i]) << "\"";
++        }
++        js << "],";
++    }
++    js << "\"data_b64\":\"" << enc << "\"}";
++    return js.str();
++}
++
+ bool crispasr_write_ctc_logits_json(const std::string& path, const crispasr_ctc_logits& logits,
+                                     const std::string& backend_name) {
+     std::ofstream f(path);
+diff --git a/examples/cli/crispasr_output.h b/examples/cli/crispasr_output.h
+index 5130013..be142ce 100644
+--- a/examples/cli/crispasr_output.h
++++ b/examples/cli/crispasr_output.h
+@@ -153,6 +153,13 @@ std::string crispasr_segments_to_native_json(const std::vector<crispasr_segment>
+ 
+ std::string crispasr_ctc_logits_to_json(const crispasr_ctc_logits& logits);
+ 
++// Compact form of the same grid (return_logits with logits_format=topk): the `k` best pieces of
++// every frame, as log probabilities, packed little endian and written as base64 under "data_b64".
++//   header, 24 bytes:  "CTK1", u32 n_frames, u32 n_vocab, u32 k, u32 stride (bytes per frame), u32 flags (0)
++//   frame t:           at 24 + t * stride:  i32 id[k], f32 logprob[k], best first, ties to the lower id
++// A piece that is not listed has a log probability at or below the frame's last one.
++std::string crispasr_ctc_logits_to_topk_json(const crispasr_ctc_logits& logits, int k);
++
+ // Remove punctuation from a segment in-place: from seg.text, each
+ // seg.words[i].text, and each seg.tokens[i].text. Called by the
+ // dispatch layer when --no-punctuation is set and the backend didn't
+diff --git a/examples/cli/crispasr_server.cpp b/examples/cli/crispasr_server.cpp
+index 73c56c9..13fff7b 100644
+--- a/examples/cli/crispasr_server.cpp
++++ b/examples/cli/crispasr_server.cpp
+@@ -474,12 +474,15 @@ static void append_ctc_logits(crispasr_ctc_logits& dst, const crispasr_ctc_logit
+     dst.n_frames += src->n_frames;
+ }
+ 
+-static std::string add_ctc_logits_to_json(const std::string& base, const crispasr_ctc_logits& logits) {
++static std::string add_ctc_logits_to_json(const std::string& base, const crispasr_ctc_logits& logits,
++                                          const whisper_params& rp) {
+     if (logits.data.empty())
+         return base;
+     try {
+         auto obj = nlohmann::json::parse(base);
+-        obj["ctc_logits"] = nlohmann::json::parse(crispasr_ctc_logits_to_json(logits));
++        obj["ctc_logits"] = nlohmann::json::parse(rp.logits_format == "topk"
++                                                      ? crispasr_ctc_logits_to_topk_json(logits, rp.logits_k)
++                                                      : crispasr_ctc_logits_to_json(logits));
+         return obj.dump();
+     } catch (...) {
+         return base;
+@@ -1991,6 +1994,8 @@ int crispasr_run_server(whisper_params& params, const std::string& host, int por
+         rp.best_of = form_int(req, "best_of", rp.best_of);
+         rp.beam_size = form_int(req, "beam_size", rp.beam_size);
+         rp.return_logits = form_bool(req, "return_logits", rp.return_logits);
++        rp.logits_format = form_string(req, "logits_format", rp.logits_format);
++        rp.logits_k = form_int(req, "logits_k", rp.logits_k);
+         // `sensitivity` is applied FIRST so an explicit entropy/logprob/
+         // no_speech/temperature_inc field in the same request still wins —
+         // same last-wins rule as the CLI, where --sensitivity is overridden by
+@@ -2093,7 +2098,7 @@ int crispasr_run_server(whisper_params& params, const std::string& host, int por
+ 
+         std::string json = crispasr_segments_to_native_json(result.segs, backend_name, result.duration_s);
+         if (rp.return_logits)
+-            json = add_ctc_logits_to_json(json, result.logits);
++            json = add_ctc_logits_to_json(json, result.logits, rp);
+         json = add_vad_segments_to_json(json, result.vad_segments_json);
+         res.set_content(json, "application/json");
+     });
+@@ -2221,6 +2226,8 @@ int crispasr_run_server(whisper_params& params, const std::string& host, int por
+         rp.best_of = form_int(req, "best_of", rp.best_of);
+         rp.beam_size = form_int(req, "beam_size", rp.beam_size);
+         rp.return_logits = form_bool(req, "return_logits", rp.return_logits);
++        rp.logits_format = form_string(req, "logits_format", rp.logits_format);
++        rp.logits_k = form_int(req, "logits_k", rp.logits_k);
+         // `sensitivity` is applied FIRST so an explicit entropy/logprob/
+         // no_speech/temperature_inc field in the same request still wins —
+         // same last-wins rule as the CLI, where --sensitivity is overridden by
+@@ -2416,7 +2423,7 @@ int crispasr_run_server(whisper_params& params, const std::string& host, int por
+             std::string json = crispasr_segments_to_openai_verbose_json(result.segs, result.duration_s, result.language,
+                                                                         task, temperature);
+             if (rp.return_logits)
+-                json = add_ctc_logits_to_json(json, result.logits);
++                json = add_ctc_logits_to_json(json, result.logits, rp);
+             json = add_vad_segments_to_json(json, result.vad_segments_json);
+             res.set_content(json, "application/json");
+         } else if (response_format == "diarized_json") {
+@@ -2424,14 +2431,14 @@ int crispasr_run_server(whisper_params& params, const std::string& host, int por
+             std::string json =
+                 crispasr_segments_to_diarized_json(result.segs, result.duration_s, result.language, task, temperature);
+             if (rp.return_logits)
+-                json = add_ctc_logits_to_json(json, result.logits);
++                json = add_ctc_logits_to_json(json, result.logits, rp);
+             json = add_vad_segments_to_json(json, result.vad_segments_json);
+             res.set_content(json, "application/json");
+         } else {
+             // Default: json — {"text": "..."}
+             std::string json = crispasr_segments_to_openai_json(result.segs);
+             if (rp.return_logits)
+-                json = add_ctc_logits_to_json(json, result.logits);
++                json = add_ctc_logits_to_json(json, result.logits, rp);
+             json = add_vad_segments_to_json(json, result.vad_segments_json);
+             res.set_content(json, "application/json");
+         }
+@@ -2511,7 +2518,8 @@ int crispasr_run_server(whisper_params& params, const std::string& host, int por
+     // -----------------------------------------------------------------------
+     svr.Get("/health", [&](const Request&, Response& res) {
+         if (ready.load()) {
+-            res.set_content("{\"status\": \"ok\", \"backend\": \"" + crispasr_json_escape(backend_name) + "\"}",
++            res.set_content("{\"status\": \"ok\", \"backend\": \"" + crispasr_json_escape(backend_name) +
++                                "\", \"features\": [\"logits_topk\"]}",
+                             "application/json");
+         } else {
+             res.status = 503;
+diff --git a/examples/cli/whisper_params.h b/examples/cli/whisper_params.h
+index 58c9c0c..9e42d59 100644
+--- a/examples/cli/whisper_params.h
++++ b/examples/cli/whisper_params.h
+@@ -181,6 +181,11 @@ struct whisper_params {
+     bool show_alternatives = false;
+     int32_t n_alternatives = 3;
+     bool return_logits = false;
++    // Server only: how return_logits is written. "dense" (default) is every logit of every
++    // frame as JSON numbers; "topk" is the logits_k best pieces per frame, packed (see
++    // crispasr_ctc_logits_to_topk_json).
++    std::string logits_format = "dense";
++    int32_t logits_k = 64;
+     std::string aligner_model;
+     // PLAN issue #62: when true, the CTC forced aligner runs even on
+     // backends that already produce native timestamps — replacing

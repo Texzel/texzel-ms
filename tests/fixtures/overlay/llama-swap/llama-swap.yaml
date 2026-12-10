@@ -1,0 +1,32 @@
+# Sample overlay fragment, merged into templates/llama-swap/llama-swap.yaml by bin/stack (scripts/swapmerge.py).
+macros:
+  batch: {engine:llama-b12855} --host 127.0.0.1 --port ${PORT} -ngl 99 -c 32768
+
+models:
+  # ---------- An outside image renderer, started by llama-swap ----------
+  "imagegen":
+    cmd: {root}/scripts/gpu-guard.sh 9000 -- /usr/bin/env -C {root}/services/imagegen ./run.sh --port ${PORT}
+    checkEndpoint: /system_stats
+    ttl: 120
+  "batch-model":
+    cmd: "/usr/bin/env GPU_GUARD_ROLE=batch {root}/scripts/gpu-guard.sh 10000 -- ${batch} -m {root}/models/llm/batch.gguf --chat-template-file {root}/templates/sample-chat/chat.jinja"
+    ttl: 900
+  "enhance":
+    cmd: {root}/scripts/gpu-guard.sh 3000 -- {root}/services/enhance/run.sh --port ${PORT}
+    ttl: 120
+
+groups:
+  # the public text group plus the enhancer (replaces the public "text" group)
+  "text":
+    swap: false
+    exclusive: true
+    members: ["gemma4-e4b", "enhance", "bge-m3", "bge-reranker"]
+  "render":
+    swap: true
+    exclusive: true
+    members: ["imagegen"]
+  "batch":
+    swap: true
+    exclusive: true
+    persistent: true
+    members: ["batch-model"]

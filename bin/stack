@@ -1,0 +1,1379 @@
+#!/usr/bin/env python3
+"""stack: set up, check and run the model stack described in manifest.toml (plus the overlay, see scripts/overlay.py).
+
+  stack install [--dry-run]      render templates and units, link units, create venvs
+  stack fetch [NAME ...]         download missing engines and models (all if no name)
+  stack up [SERVICE ...]         enable and start services (all if no name)
+  stack down [SERVICE ...]       stop and disable services
+  stack restart [SERVICE ...] [--wait SECONDS] [--force]
+                                 restart services; llama-swap is held back while a busy hook answers (a job that must not be killed)
+  stack unload [MODEL] [--wait SECONDS] [--force]
+                                 unload one model (or all) through llama-swap; same busy check
+  stack backend                  the GPU backend in use (settings.toml `backend`, auto by default) and the card it reads
+  stack asr-mode [on-demand|always-on]
+                                 show or set the ASR preload mode (settings.toml, takes effect in seconds, no restart)
+  stack asr-refresh-at [HH:MM]   show or set the nightly refresh time for always-on mode (default 03:30)
+  stack asr-refresh-until [HH:MM]
+                                 show or set the last time the refresh may still start (default 05:00)
+  stack status                   one line per service
+  stack check                    one line (OK or FAIL) for units, router, idle, GPU, linger and containers; appended to logs/status-check.log
+  stack update [--dry-run] [--to REV] [--wait SECONDS] [--force]
+                                 save this version, move to the new one, install, up, check; go back by itself on FAIL
+  stack update --rollback        go back to the saved version
+  stack doctor [--deep]          check everything; --deep also hashes every model file
+  stack reclaim --list           what can be deleted, with size and reason
+  stack reclaim --apply ID ...   delete the listed items (IDs from --list)
+  stack refs PATH ...            files that still mention PATH (for moving folders)
+  stack export texzel            config.yaml endpoints for Texzel
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent
+MANIFEST = HERE / "manifest.toml"
+UNIT_DIR = Path(os.environ.get("STACK_UNIT_DIR") or Path.home() / ".config/systemd/user")
+GREEN, RED, YELLOW, DIM, END = ("\033[32m", "\033[31m", "\033[33m", "\033[2m", "\033[0m") if sys.stdout.isatty() else ("",) * 5
+sys.path.insert(0, str(HERE / "scripts"))
+import gpu  # noqa: E402
+import overlay  # noqa: E402
+import stack_settings  # noqa: E402
+import swapmerge  # noqa: E402
+
+PH = re.compile(r"(?<!\$)\{(root|port|engine:[\w-]+|libs:[\w-]+|model:[\w-]+|svc:[\w-]+)\}")
+
+
+def apply_backend(m: dict, backend: str) -> dict:
+    """Per backend engine settings: `[engines.NAME.backends.<backend>]` replaces the engine's keys, and `{backend}` in a string key
+    becomes the backend's name. An engine with `backends = [...]` (a list) and without this backend is dropped. A service with
+    `backends = [...]` that does not list this backend gets no venv."""
+    m["_backend"] = backend
+    for name in list(m.get("engines", {})):
+        e = dict(m["engines"][name])
+        over = e.pop("backends", None)
+        if isinstance(over, list):
+            if backend not in over:
+                del m["engines"][name]
+                continue
+        elif isinstance(over, dict) and backend in over:
+            e.update(over[backend])
+        m["engines"][name] = {k: v.replace("{backend}", backend) if isinstance(v, str) else v for k, v in e.items()}
+    return m
+
+
+def load() -> dict:
+    m = overlay.load_manifest(HERE)
+    m["_root"] = Path(os.environ.get("STACK_ROOT") or os.path.expanduser(m["stack"]["root"]))
+    return apply_backend(m, gpu.backend())
+
+
+def service_supported(m: dict, s: dict) -> bool:
+    return not s.get("backends") or m["_backend"] in s["backends"]
+
+
+def p(m: dict, rel: str) -> Path:
+    rel = os.path.expanduser(rel)
+    return Path(rel) if rel.startswith("/") else m["_root"] / rel
+
+
+def engine_bin(m: dict, name: str) -> Path:
+    e = m["engines"][name]
+    return Path(e["bin"]) if e["bin"].startswith("/") else p(m, e["path"]) / e["bin"]
+
+
+def model_path(m: dict, name: str) -> Path:
+    x = m["models"][name]
+    return p(m, f"models/{x['role']}/{x['file']}")
+
+
+def unpacked(m: dict, name: str) -> bool:
+    """A model that is an archive (`extract` = the folder it holds) is unpacked when that folder has its `extract_check` file."""
+    x = m["models"][name]
+    return (model_path(m, name).parent / x["extract"] / x.get("extract_check", "")).exists()
+
+
+def archive_removed(m: dict, name: str) -> bool:
+    """An archive model whose archive is gone but whose unpacked folder is complete: nothing to fetch, nothing wrong."""
+    x = m["models"][name]
+    return bool(x.get("extract")) and not model_path(m, name).exists() and unpacked(m, name)
+
+
+def unpack(m: dict, name: str) -> None:
+    """Unpack a model archive beside itself (tar, any compression). The archive stays until the owner deletes it; once the
+    folder is unpacked a missing archive is not a problem (`archive_removed`)."""
+    path = model_path(m, name)
+    with tarfile.open(path) as t:
+        t.extractall(path.parent, filter="data")
+
+
+def svc_dir(m: dict, name: str) -> Path:
+    return p(m, m["services"][name].get("dir", f"services/{name}"))
+
+
+def unit_name(name: str, s: dict) -> str:
+    return s.get("unit", name)
+
+
+def render(m: dict, text: str, port: int | None = None) -> str:
+    def rep(mo):
+        key = mo[1]
+        if key == "root":
+            return str(m["_root"])
+        if key == "port":
+            return str(port)
+        kind, name = key.split(":", 1)
+        if kind == "engine":
+            return str(engine_bin(m, name))
+        if kind == "libs":
+            e = m["engines"][name]
+            return ":".join(str(p(m, e["path"]) / d) for d in e.get("libs", []))
+        if kind == "model":
+            return str(model_path(m, name))
+        if kind == "svc":
+            return str(svc_dir(m, name))
+        raise KeyError(key)
+    text = re.sub(r"(^|[\s=:])~/", lambda mo: mo[1] + str(Path.home()) + "/", text)
+    return PH.sub(rep, text)
+
+
+# ------------------------------------------------------------------ units
+def units_for(m: dict, name: str, s: dict) -> dict[str, str]:
+    """Unit files (name -> text) for one service."""
+    out: dict[str, str] = {}
+    u = unit_name(name, s)
+    if s.get("managed_by"):
+        return out
+    if s.get("kind") == "llama-swap":
+        cfg = p(m, f"generated/llama-swap/{name}.yaml")
+        execs = f"{engine_bin(m, 'llama-swap')} -config {cfg} -listen {s['listen']}:{s['port']} -watch-config"
+        restart = "always"
+    else:
+        execs = render(m, s["exec"])
+        restart = s.get("restart", "on-failure")
+    lines = ["[Unit]", f"Description={s.get('description', name)}", "StartLimitIntervalSec=0"]
+    after = [unit_name(a, m["services"][a]) + ".service" for a in s.get("after", [])]
+    if s.get("socket"):
+        lines += [f"Requires={u}.socket", f"After={u}.socket network-online.target"]
+    else:
+        lines += ["After=" + " ".join(after + ["network-online.target"]), "Wants=network-online.target"]
+    lines += ["", "[Service]", f"Type={'oneshot' if s.get('oneshot') else 'simple'}"]
+    if s.get("dir"):
+        lines.append(f"WorkingDirectory={svc_dir(m, name)}")
+    if s.get("env_file"):
+        lines.append(f"EnvironmentFile=-{render(m, s['env_file'])}")
+    for k, v in s.get("env", {}).items():
+        lines.append(f"Environment={k}={v}")
+    if s.get("path"):
+        lines.append("Environment=PATH=" + ":".join([os.path.expanduser(x) for x in s["path"]] + ["/usr/local/bin", "/usr/bin", "/bin"]))
+    lines.append(f"ExecStart={execs}")
+    if not s.get("oneshot"):
+        lines += [f"Restart={restart}", "RestartSec=3"]
+    if s.get("timeout_start"):
+        lines.append(f"TimeoutStartSec={s['timeout_start']}")
+    if not s.get("socket") and not s.get("timer"):
+        lines += ["", "[Install]", "WantedBy=default.target"]
+    out[f"{u}.service"] = "\n".join(lines) + "\n"
+    if s.get("socket"):
+        out[f"{u}.socket"] = (f"[Unit]\nDescription={s.get('description', name)} (socket, starts the service on first request)\n\n"
+                              f"[Socket]\nListenStream={s['socket']}\n\n[Install]\nWantedBy=sockets.target\n")
+    if s.get("timer"):
+        if s.get("timer_boot"):  # after boot, then every `timer` after the last run (no random delay: a health check)
+            when = f"OnBootSec={s['timer_boot']}\nOnUnitActiveSec={s['timer']}\n"
+        else:
+            when = f"OnCalendar={s['timer']}\nPersistent=true\nRandomizedDelaySec=15min\n"
+        out[f"{u}.timer"] = (f"[Unit]\nDescription={s.get('description', name)} (timer)\n\n[Timer]\n{when}"
+                             "\n[Install]\nWantedBy=timers.target\n")
+    return out
+
+
+def swap_template(m: dict, name: str, s: dict) -> str:
+    """The llama-swap template of a service, with the overlay's fragment (<overlay>/llama-swap/<service>.yaml) merged in."""
+    text = (HERE / s["template"]).read_text()
+    ov = m.get("_overlay")
+    frag = Path(ov) / "llama-swap" / f"{name}.yaml" if ov else None
+    if frag and frag.exists():
+        text = swapmerge.merge(text, frag.read_text())
+    return text
+
+
+def rendered(m: dict) -> dict[Path, str]:
+    """Every generated file and its expected content."""
+    out: dict[Path, str] = {}
+    hdr = "# Generated by `stack install` from the stack templates and the overlay. Do not edit; edit the template.\n"
+    for name, s in m["services"].items():
+        if s.get("retired"):  # a retired service gets no units, so install never links it again
+            continue
+        if s.get("kind") == "llama-swap":
+            out[p(m, f"generated/llama-swap/{name}.yaml")] = hdr + render(m, swap_template(m, name, s), s.get("port"))
+        for fn, text in units_for(m, name, s).items():
+            out[p(m, f"generated/systemd/{fn}")] = "# Generated by `stack install`. Do not edit.\n" + text
+    return out
+
+
+def sh(cmd: list[str] | str, check: bool = False, **kw) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, shell=isinstance(cmd, str), text=True, capture_output=True, check=check, **kw)
+
+
+def systemctl(*args: str) -> subprocess.CompletedProcess:
+    return sh(["systemctl", "--user", *args])
+
+
+# ---------------------------------------------------------------- install
+TORCH_PACKAGES = ("torch", "torchaudio", "torchvision")
+
+
+def torch_index(m: dict, s: dict) -> list[str]:
+    """uv arguments that take the PyTorch wheels of this backend: `[backends.<backend>] torch_index` in the manifest, for a service
+    whose requirements name torch. Nothing when the backend sets none (cuda: the default PyPI wheels)."""
+    url = (m.get("backends") or {}).get(m["_backend"], {}).get("torch_index")
+    if not url or not any(re.split(r"[<>=!~ \[]", r, maxsplit=1)[0] in TORCH_PACKAGES for r in s["requirements"]):
+        return []
+    return ["--index-url", url, "--extra-index-url", "https://pypi.org/simple"]
+
+
+def install_root_files(m: dict, dry: bool) -> None:
+    """The overlay's files in the stack root: `[root] links` ({path under the root: path in the overlay}) become symlinks, and those
+    paths and `[root] exclude` (folders the machine keeps in the root, outside git) go into this checkout's .git/info/exclude, so
+    `stack update` sees a clean folder when the root is the checkout. An existing file that is not the link is never replaced."""
+    conf, ov = m.get("root") or {}, m.get("_overlay")
+    links = conf.get("links") or {}
+    for rel, target in links.items():
+        if ov is None:
+            raise SystemExit(f"[root] links names {rel} but no overlay folder is set")
+        link, dest = p(m, rel), Path(ov) / target
+        if link.is_symlink() and link.resolve() == dest.resolve():
+            continue
+        if link.exists() or link.is_symlink():
+            print(f"{YELLOW}not linked{END} {link}: something else is there already")
+            continue
+        print(f"{'would link' if dry else 'link'} {link} -> {dest}")
+        if not dry:
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(dest)
+    paths = sorted({*(r.rstrip("/") for r in links), *(conf.get("exclude") or [])})
+    excl = HERE / ".git" / "info" / "exclude"
+    if not paths or not excl.parent.is_dir():
+        return
+    begin, end = "# >>> stack overlay (bin/stack install)\n", "# <<< stack overlay\n"
+    old = excl.read_text() if excl.exists() else ""
+    kept = re.sub(re.escape(begin) + r".*?" + re.escape(end), "", old, flags=re.S)
+    new = kept + begin + "".join(f"/{x}\n" for x in paths) + end
+    if new != old:
+        print(f"{'would write' if dry else 'write'} {excl}")
+        if not dry:
+            excl.write_text(new)
+
+
+def cmd_install(m: dict, dry: bool) -> int:
+    files = rendered(m)
+    for path, text in files.items():
+        old = path.read_text() if path.exists() else None
+        if old != text:
+            print(f"{'would write' if dry else 'write'} {path}")
+            if not dry:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+    UNIT_DIR.mkdir(parents=True, exist_ok=True)
+    backup = p(m, "logs/replaced-units")
+    for path in files:
+        if path.parent.name != "systemd":
+            continue
+        link = UNIT_DIR / path.name
+        if link.is_symlink() and link.resolve() == path:
+            continue
+        print(f"{'would link' if dry else 'link'} {link} -> {path}")
+        if dry:
+            continue
+        if link.exists() or link.is_symlink():
+            backup.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(link), backup / link.name)
+            print(f"  previous unit kept in {backup / link.name}")
+        link.symlink_to(path)
+    for name, s in m["services"].items():
+        if s.get("requirements") and not service_supported(m, s):
+            print(f"skip venv {s['venv']}: {name} has no build for the {m['_backend']} backend (it runs on: {', '.join(s['backends'])})")
+            continue
+        if s.get("requirements") and not (p(m, s["venv"]) / "bin/python").exists():
+            print(f"{'would create' if dry else 'create'} venv {s['venv']} with {', '.join(s['requirements'])}")
+            if not dry:
+                sh(["uv", "venv", str(p(m, s["venv"]))], check=True)
+                sh(["uv", "pip", "install", "--python", str(p(m, s["venv"]) / "bin/python"), *torch_index(m, s), *s["requirements"]], check=True)
+    install_root_files(m, dry)
+    for d in ("logs", "models"):
+        if not dry:
+            p(m, d).mkdir(parents=True, exist_ok=True)
+    for name, s in m["services"].items():  # units chdir into these
+        if s.get("dir") and not dry:
+            svc_dir(m, name).mkdir(parents=True, exist_ok=True)
+    if not dry:
+        systemctl("daemon-reload")
+    print("done" if not dry else "dry run: nothing changed")
+    return 0
+
+
+# ------------------------------------------------------------------ fetch
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 22), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def download(url: str, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_suffix(dest.suffix + ".part")
+    r = sh(["curl", "-fL", "--retry", "3", "-C", "-", "-o", str(part), url])
+    if r.returncode != 0:
+        raise SystemExit(f"download failed: {url}\n{r.stderr[-400:]}")
+    part.rename(dest)
+
+
+def default_fetch(m: dict) -> list[str]:
+    """What a plain `stack fetch` gets: every engine and model that is not optional. An optional one (the crispasr-topk build, the
+    MMS aligner with its CC BY-NC 4.0 licence) is fetched only when it is named."""
+    return [n for n, e in m["engines"].items() if not e.get("optional")] + [n for n, x in m["models"].items() if not x.get("optional")]
+
+
+def cmd_fetch(m: dict, names: list[str]) -> int:
+    want = names or default_fetch(m)
+    for n in want:
+        if n in m["engines"]:
+            e = m["engines"][n]
+            if engine_bin(m, n).exists():
+                continue
+            if e.get("package"):
+                print(f"{n}: install the system package `{e['package']}` (version {e['version']}) with your package manager")
+                continue
+            dest = p(m, e["path"])
+            if e.get("git"):
+                print(f"{n}: clone {e['git']} at {e['version']} and build")
+                if not (dest / ".git").exists():
+                    sh(["git", "clone", "--recurse-submodules", e["git"], str(dest)], check=True)
+                sh(["git", "-C", str(dest), "checkout", e["version"]], check=True)
+                sh(["git", "-C", str(dest), "submodule", "update", "--init", "--recursive"], check=True)
+                if e.get("patches"):   # a patch that fails stops the build (scripts/apply-patches)
+                    r = subprocess.run([str(HERE / "scripts/apply-patches"), str(HERE / e["patches"]), str(dest)])
+                    if r.returncode:
+                        return r.returncode
+                r = subprocess.run(e["build"].replace("{repo}", str(HERE)), shell=True, cwd=dest,
+                                   env={**os.environ, "STACK_BACKEND": m["_backend"]})   # the build scripts read it (scripts/build-llama)
+                if r.returncode:
+                    return r.returncode
+            else:
+                for url in [e["url"], *e.get("extra_urls", [])]:
+                    print(f"{n}: download {url}")
+                    tgz = dest / Path(url).name
+                    download(url, tgz)
+                    with tarfile.open(tgz) as t:
+                        t.extractall(dest, filter="data")
+                    tgz.unlink()
+        elif n in m["models"]:
+            x, path = m["models"][n], model_path(m, n)
+            if archive_removed(m, n):
+                print(f"{n}: unpacked in {x['extract']}, archive removed on purpose, nothing to fetch")
+                continue
+            if path.exists() and path.stat().st_size == x["size"]:
+                if x.get("extract") and not unpacked(m, n):
+                    unpack(m, n)
+                continue
+            if not x.get("url") and not x.get("hf"):
+                print(f"{RED}{n}: the manifest names no download for it.{END} Set `hf` or `url` for [models.{n}] in stack.local.toml "
+                      f"(source: {x.get('source', 'see the manifest')}); size and sha256 still pin the file.")
+                return 1
+            url = x.get("url") or f"https://huggingface.co/{x['hf']}/resolve/main/{x.get('hf_file', x['file'])}"
+            if x.get("license_label"):
+                print(f"{n}: licence: {x['license_label']}. By fetching it you accept that licence for your use.")
+            if x.get("credit"):
+                print(f"{n}: credit: {x['credit']}")
+            print(f"{n}: download {url} ({x['size'] / 1e9:.1f} GB)")
+            download(url, path)
+            if sha256(path) != x["sha256"]:
+                print(f"{RED}{n}: checksum does not match the manifest{END}")
+                return 1
+            if x.get("extract"):
+                unpack(m, n)
+        else:
+            print(f"unknown name {n}")
+            return 2
+    print("all fetched")
+    return 0
+
+
+# ----------------------------------------------------------- up and down
+def service_units(m: dict, names: list[str]) -> list[str]:
+    out = []
+    for n in names or list(m["services"]):
+        s = m["services"][n]
+        if s.get("managed_by") or s.get("retired"):
+            continue
+        u = unit_name(n, s)
+        out.append(f"{u}.socket" if s.get("socket") else f"{u}.timer" if s.get("timer") else f"{u}.service")
+    return out
+
+
+def cmd_up(m: dict, names: list[str]) -> int:
+    us = service_units(m, names)
+    r = systemctl("enable", "--now", *us)
+    print(r.stdout + r.stderr or "started: " + " ".join(us))
+    return r.returncode
+
+
+def cmd_down(m: dict, names: list[str]) -> int:
+    us = service_units(m, names)
+    r = systemctl("disable", "--now", *us)
+    for n in names or list(m["services"]):
+        s = m["services"][n]
+        if not s.get("retired") and (s.get("socket") or s.get("timer")):
+            systemctl("stop", unit_name(n, s) + ".service")
+    print(r.stdout + r.stderr or "stopped: " + " ".join(us))
+    return r.returncode
+
+
+# ------------------------------------------------- restart and unload, with the busy check
+def swap_base(m: dict) -> str:
+    return f"http://127.0.0.1:{m['services']['llama-swap']['port']}"
+
+
+def render_guard(m: dict, rest: list[str]) -> int:
+    """0 when it is safe to stop llama-swap or unload a guarded model: no busy hook of the overlay answers (scripts/overlay.py).
+    --wait N polls for N seconds; --force skips the check."""
+    if "--force" in rest:
+        return 0
+    wait = float(rest[rest.index("--wait") + 1]) if "--wait" in rest else 0.0
+    reason = overlay.wait_idle(swap_base(m), wait, m=m)
+    if reason:
+        hit = overlay.busy(swap_base(m), m)
+        print(f"{RED}refused:{END} {reason}. A restart or an unload kills {hit[0] if hit else 'the running job'}. "
+              "Retry later, use --wait SECONDS, or --force to do it anyway.")
+        return 1
+    return 0
+
+
+def cmd_restart(m: dict, rest: list[str]) -> int:
+    names = [a for i, a in enumerate(rest) if not a.startswith("--") and (i == 0 or rest[i - 1] != "--wait")]
+    guarded = any(m["services"][n].get("kind") == "llama-swap" for n in (names or m["services"]) if n in m["services"])
+    if guarded and render_guard(m, rest):
+        return 1
+    units = [u.replace(".socket", ".service") if u.endswith(".socket") else u for u in service_units(m, names)]
+    r = systemctl("restart", *units)
+    print(r.stdout + r.stderr or "restarted: " + " ".join(units))
+    return r.returncode
+
+
+def cmd_unload(m: dict, rest: list[str]) -> int:
+    names = [a for i, a in enumerate(rest) if not a.startswith("--") and (i == 0 or rest[i - 1] != "--wait")]
+    model = names[0] if names else ""
+    if (not model or model in overlay.guarded_models(m)) and render_guard(m, rest):
+        return 1
+    base = swap_base(m)
+    req = urllib.request.Request(f"{base}/api/models/unload/{model}" if model else f"{base}/unload",
+                                 method="POST" if model else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            print(f"unloaded {model or 'all models'} (HTTP {resp.status})")
+        return 0
+    except Exception as e:  # noqa: BLE001
+        print(f"{RED}unload failed:{END} {type(e).__name__}: {e}")
+        return 1
+
+
+# ------------------------------------------------------------ health checks
+def http_ok(url: str, timeout: float = 4) -> tuple[bool, str]:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return r.status < 400, f"HTTP {r.status}"
+    except urllib.error.HTTPError as e:
+        return e.code < 500, f"HTTP {e.code}"
+    except Exception as e:  # noqa: BLE001
+        return False, type(e).__name__
+
+
+def tcp_ok(host: str, port: int, timeout: float = 3) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def service_health(m: dict, name: str, s: dict) -> tuple[str, str]:
+    """(state, detail): state is ok, idle, down or n/a."""
+    if s.get("managed_by"):
+        return "n/a", f"started by {s['managed_by']}"
+    u = unit_name(name, s)
+    if s.get("timer"):
+        a = systemctl("is-active", f"{u}.timer").stdout.strip()
+        return ("ok" if a == "active" else "down"), f"timer {a}"
+    if s.get("socket"):
+        a = systemctl("is-active", f"{u}.socket").stdout.strip()
+        svc = systemctl("is-active", f"{u}.service").stdout.strip()
+        if a != "active":
+            return "down", f"socket {a}"
+        return ("ok", "running") if svc == "active" else ("idle", "socket listening, starts on first request")
+    a = systemctl("is-active", f"{u}.service").stdout.strip()
+    if a != "active":
+        return "down", a
+    if s.get("health"):
+        ok, why = http_ok(f"http://127.0.0.1:{s['port']}{s['health']}")
+        return ("ok" if ok else "down"), why
+    if s.get("health_tcp"):
+        return ("ok", f"port {s['port']} open") if tcp_ok("127.0.0.1", s["port"]) else ("down", f"port {s['port']} closed")
+    return "ok", "active"
+
+
+def mark(state: str) -> str:
+    return {"ok": f"{GREEN}ok  {END}", "idle": f"{GREEN}idle{END}", "n/a": f"{DIM}--  {END}",
+            "warn": f"{YELLOW}warn{END}"}.get(state, f"{RED}FAIL{END}")
+
+
+def cmd_status(m: dict) -> int:
+    bad = 0
+    for n, s in m["services"].items():
+        if s.get("retired"):
+            print(f"{mark('n/a')} {n:22} {'':7} retired (no units are generated or linked)")
+            continue
+        st, why = service_health(m, n, s)
+        port = f":{s['port']}" if s.get("port") else ""
+        print(f"{mark(st)} {n:22} {port:7} {why}")
+        if st == "down":
+            bad += 1
+            u = unit_name(n, s)
+            log = sh(["journalctl", "--user", "-u", f"{u}.service", "-n", "5", "--no-pager", "-o", "cat"]).stdout
+            print("".join(f"      {DIM}{line}{END}\n" for line in log.splitlines()), end="")
+    return 1 if bad else 0
+
+
+# ------------------------------------------------------------------ check
+CHECK_LOG_LINES = 1000
+RECREATE_WAIT = 60  # seconds to wait for a recreated container to settle
+
+
+def check_units(m: dict) -> tuple[int, list[str], list[str]]:
+    """(unit count, units not active, units not enabled for boot). Covers every stack unit plus [check] extra_units."""
+    units = service_units(m, []) + list(m.get("check", {}).get("extra_units", []))
+    down, off = [], []
+    for u in units:
+        if systemctl("is-active", u).stdout.strip() != "active":
+            down.append(u)
+        if systemctl("is-enabled", u).stdout.strip() != "enabled":
+            off.append(u)
+    return len(units), down, off
+
+
+def probe_json(url: str, timeout: float = 8):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return r.status, json.loads(r.read() or b"null")
+
+
+def gpu_mem() -> str:
+    """'used/totalMiB' of the first card (scripts/gpu.py), empty when it cannot be read."""
+    used, total = gpu.used_mb(), gpu.total_mb()
+    if used is None or total is None:
+        return ""
+    return f"{used}/{total}MiB"
+
+
+def linger_on() -> bool:
+    user = os.environ.get("USER") or Path.home().name
+    return "Linger=yes" in sh(["loginctl", "show-user", user, "-p", "Linger"]).stdout
+
+
+def check_line(m: dict, now: str) -> tuple[bool, str]:
+    """(ok, one line). A unit that is not active or not enabled, a router that does not answer or lingering off is a FAIL."""
+    base = swap_base(m)
+    n, down, off = check_units(m)
+    problems = []
+    if down:
+        problems.append(f"down={','.join(down)}")
+    if off:
+        problems.append(f"not-enabled={','.join(off)}")
+    try:
+        code, _ = probe_json(f"{base}/upstream/auto/health")
+        router = f"router={code}"
+    except urllib.error.HTTPError as e:
+        router = f"router={e.code}"
+        problems.append(router)
+    except Exception as e:  # noqa: BLE001
+        router = f"router={type(e).__name__}"
+        problems.append(router)
+    try:
+        idle = f"idle={str(probe_json(f'{base}/upstream/auto/idle')[1].get('idle')).lower()}"
+    except Exception as e:  # noqa: BLE001
+        idle = f"idle={type(e).__name__}"
+        problems.append(idle)
+    gpu = gpu_mem()
+    if not gpu:
+        problems.append("gpu=unavailable")
+    lin = linger_on()
+    if not lin:
+        problems.append("linger=off")
+    parts = [f"units={n - len(down)}/{n}up,{n - len(off)}/{n}enabled", router, idle, f"gpu={gpu or 'n/a'}", f"linger={'yes' if lin else 'no'}"]
+    cok, cfield = check_containers(m)
+    if cfield:
+        parts.append(cfield)
+    if not cok:
+        problems.append(cfield)
+    if problems:
+        return False, f"{now} FAIL {' '.join(problems)} | " + " ".join(parts)
+    return True, f"{now} OK " + " ".join(parts)
+
+
+def container_state(name: str) -> dict | None:
+    """What one container is doing, from docker inspect. None when docker or the container is missing."""
+    try:
+        r = sh(["docker", "inspect", name])
+    except FileNotFoundError:
+        return None
+    if r.returncode:
+        return None
+    try:
+        d = json.loads(r.stdout)[0]
+    except (ValueError, IndexError):
+        return None
+    st = d.get("State", {})
+    return {"running": bool(st.get("Running")), "restarting": bool(st.get("Restarting")) or st.get("Status") == "restarting",
+            "health": (st.get("Health") or {}).get("Status"),
+            "networks": len((d.get("NetworkSettings") or {}).get("Networks") or {})}
+
+
+def container_problem(c: dict) -> str:
+    """Empty when the container is fine, else one word: missing, restarting, no-network, down, unhealthy."""
+    s = container_state(c["name"])
+    if s is None:
+        return "missing"
+    if s["restarting"]:
+        return "restarting"
+    if not s["running"]:
+        return "down"
+    if s["networks"] < 1:
+        return "no-network"
+    if s["health"] == "unhealthy":
+        return "unhealthy"
+    return ""
+
+
+def recreate_container(m: dict, c: dict, why: str) -> bool:
+    """Make the container again through Compose in its project folder, log it, wait for it to settle."""
+    import time
+    from datetime import datetime
+    folder = Path(os.path.expanduser(c["project"]))
+    r = sh(["docker", "compose", "up", "-d", "--no-deps", "--no-build", "--force-recreate", c["service"]], cwd=folder)
+    ok = r.returncode == 0
+    for _ in range(int(RECREATE_WAIT // 3) if ok else 0):
+        if not container_problem(c):
+            break
+        time.sleep(3)
+    ok = ok and not container_problem(c)
+    log = p(m, "logs/container-recreate.log")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a") as f:
+        f.write(f"{datetime.now().astimezone().isoformat(timespec='seconds')} recreate {c['name']} ({why}) in {folder}: {'ok' if ok else 'FAILED ' + r.stderr.strip()[-200:]}\n")
+    return ok
+
+
+def check_containers(m: dict) -> tuple[bool, str]:
+    """(ok, status field). Each container in [[containers]] must run, be healthy and have a network.
+    A container with no network or in a restart loop is recreated once and checked again."""
+    cs = m.get("containers", [])
+    if not cs:
+        return True, ""
+    bad, fixed = [], []
+    for c in cs:
+        why = container_problem(c)
+        if why in ("no-network", "restarting"):
+            if recreate_container(m, c, why):
+                fixed.append(c["name"])
+                continue
+            why += "-recreate-failed"
+        if why:
+            bad.append(f"{c['name']}:{why}")
+    field = f"containers={len(cs) - len(bad)}/{len(cs)}ok"
+    if fixed:
+        field += f",recreated={'+'.join(fixed)}"
+    if bad:
+        field += f",bad={'+'.join(bad)}"
+    return not bad, field
+
+
+def cmd_check(m: dict) -> int:
+    from datetime import datetime
+    ok, line = check_line(m, datetime.now().astimezone().isoformat(timespec="seconds"))
+    log = p(m, "logs/status-check.log")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    old = log.read_text().splitlines() if log.exists() else []
+    log.write_text("\n".join((old + [line])[-CHECK_LOG_LINES:]) + "\n")
+    print(line)
+    return 0 if ok else 1
+
+
+# ----------------------------------------------------------------- update
+def git(*args: str) -> subprocess.CompletedProcess:
+    return sh(["git", "-C", str(HERE), *args])
+
+
+def run_stack(*args: str) -> tuple[int, str]:
+    """Run bin/stack as a new process, so an update runs the new code, not the code that started it."""
+    r = sh([sys.executable, str(HERE / "bin/stack"), *args])
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def update_state(m: dict) -> Path:
+    return p(m, "logs/update")
+
+
+def save_previous(m: dict, rev: str) -> None:
+    """Keep the version now installed: its git rev and a copy of every installed unit."""
+    d = update_state(m)
+    shutil.rmtree(d / "units", ignore_errors=True)
+    (d / "units").mkdir(parents=True, exist_ok=True)
+    for path in rendered(m):
+        if path.exists():
+            shutil.copy2(path, d / "units" / path.name)
+    (d / "previous.json").write_text(json.dumps({"rev": rev}))
+
+
+def changed_models(m: dict, old: str, new: str) -> list[str]:
+    """The llama-swap models whose code changed between two revisions: a service with `managed_by = "llama-swap"` whose `dir`
+    holds a changed file. The model id is the service's `model` key, else its name (the router is model "auto")."""
+    files = git("diff", "--name-only", old, new).stdout.split()
+    out: list[str] = []
+    for name, s in m["services"].items():
+        d = str(s.get("dir", "")).rstrip("/")
+        if s.get("managed_by") == "llama-swap" and d and any(f.startswith(d + "/") for f in files):
+            out.append(s.get("model", name))
+    return out
+
+
+def reload_models(m: dict, models: list[str]) -> list[str]:
+    """Unload each model so llama-swap starts it again on the new code (a running process keeps the code it was started with).
+    Uses cmd_unload, so a busy hook refuses it, and a router with a job in flight is left alone. Returns the lines to print."""
+    if not models:
+        return []
+    if overlay.wait_idle(swap_base(m), 0, m=m):
+        hit = overlay.busy(swap_base(m), m)
+        return [f"reload: not done, {hit[0] if hit else 'another job'} is running. Run `stack unload {' '.join(models)}` when it ends: "
+                f"{', '.join(models)} still run the old code."]
+    out = []
+    for model in models:
+        if model == "auto":
+            try:
+                if not probe_json(f"{swap_base(m)}/upstream/auto/idle")[1].get("idle", True):
+                    out.append("reload: not done for auto, the router has a job running. Run `stack unload auto` when it ends: it still runs the old code.")
+                    continue
+            except Exception:  # noqa: BLE001  (the router is not running: there is nothing to reload)
+                continue
+        out.append(f"reload: {model} " + ("unloaded, it starts again on the new code" if cmd_unload(m, [model]) == 0 else "FAILED to unload"))
+    return out
+
+
+def finish_update(m: dict, fail_check: bool, models: list[str] | None = None) -> tuple[bool, str]:
+    """install, up, reload the models whose code changed, check with the checked out code. (ok, text)."""
+    out = []
+    for step in (("install",), ("up",), ("reload",), ("check",)):
+        if step[0] == "reload":
+            out += reload_models(m, models or [])
+            continue
+        rc, text = run_stack(*step)
+        out.append(f"stack {step[0]}: {text.splitlines()[-1] if text else 'done'}")
+        if rc:
+            return False, "\n".join(out)
+    if fail_check:
+        return False, "\n".join(out + ["stack check: forced to fail (--fail-check)"])
+    return True, "\n".join(out)
+
+
+def rollback(m: dict, rev: str) -> int:
+    print(f"Rolling back to {rev[:9]}.")
+    current = git("rev-parse", "HEAD").stdout.strip()
+    r = git("reset", "--hard", rev)
+    if r.returncode:
+        print(f"{RED}Rollback failed:{END} git could not go back. {r.stderr.strip()}")
+        return 2
+    ok, text = finish_update(m, False, changed_models(m, current, rev) if current else [])
+    print(text)
+    if not ok:
+        print(f"{RED}The old version also fails its check.{END} Look at: stack status")
+        return 2
+    print(f"{GREEN}Rolled back.{END} The old version is running and its check is OK.")
+    return 0
+
+
+def cmd_update(m: dict, rest: list[str]) -> int:
+    """Move this folder to a newer version, check it, and go back by itself if the check fails."""
+    state = update_state(m)
+    if "--rollback" in rest:
+        f = state / "previous.json"
+        if not f.exists():
+            print("No previous version is saved yet.")
+            return 1
+        if render_guard(m, rest):
+            return 1
+        return rollback(m, json.loads(f.read_text())["rev"])
+    dry, fail_check = "--dry-run" in rest, "--fail-check" in rest
+    to = rest[rest.index("--to") + 1] if "--to" in rest else ""
+    prev = git("rev-parse", "HEAD").stdout.strip()
+    if not prev:
+        print(f"{RED}Stop:{END} {HERE} is not a git folder.")
+        return 1
+    if git("status", "--porcelain").stdout.strip():
+        print(f"{RED}Stop:{END} the folder has changes that are not saved in git. Save or remove them first.")
+        return 1
+    fetch = git("fetch", "origin")
+    if fetch.returncode:
+        print(f"{RED}Stop:{END} cannot get the new version. {fetch.stderr.strip()[-200:]}")
+        return 1
+    target = to or "FETCH_HEAD"
+    new = git("rev-parse", f"{target}^{{commit}}").stdout.strip()
+    if not new:
+        print(f"{RED}Stop:{END} there is no version called {target}.")
+        return 1
+    if dry:
+        busy = overlay.wait_idle(swap_base(m), 0, m=m)
+        print(f"Dry run. Nothing changes.\nNow: {prev[:9]}. New: {new[:9]}.")
+        print(git("log", "--oneline", f"{prev}..{new}").stdout.strip() or "No new commits.")
+        print("Steps: save the old version, move to the new one, stack install, stack up, unload the llama-swap models whose code changed "
+              f"({', '.join(changed_models(m, prev, new)) or 'none'}), stack check. "
+              "If the check fails, go back to the old version.")
+        print(f"The card is busy ({busy}), so an update would be refused now." if busy else "Nothing holds the card, so an update can start.")
+        return 0
+    if render_guard(m, rest):
+        return 1
+    save_previous(m, prev)
+    print(f"Saved the old version {prev[:9]}. Moving to {new[:9]}.")
+    r = git("merge", "--ff-only", new)
+    if r.returncode:
+        print(f"{RED}Stop:{END} the move failed, nothing changed. {r.stderr.strip()[-200:]}")
+        return 1
+    ok, text = finish_update(m, fail_check, changed_models(m, prev, new))
+    print(text)
+    log = update_state(m) / "update.log"
+    from datetime import datetime
+    with log.open("a") as f:
+        f.write(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {prev[:9]} -> {new[:9]} {'OK' if ok else 'FAIL'}\n")
+    if ok:
+        print(f"{GREEN}Updated to {new[:9]}.{END} The old version {prev[:9]} is saved. Go back with: stack update --rollback")
+        return 0
+    print(f"{RED}The check failed.{END}")
+    rc = rollback(m, prev)
+    return rc or 1
+
+
+# ------------------------------------------------------------------ doctor
+def cmd_doctor(m: dict, deep: bool) -> int:
+    fails: list[str] = []
+    fixes: list[str] = []
+
+    def line(state: str, what: str, detail: str = "", fix: str = ""):
+        print(f"{mark(state)} {what}{(DIM + '  ' + detail + END) if detail else ''}")
+        if state == "fail":
+            fails.append(what)
+            if fix:
+                fixes.append(fix)
+
+    print(f"GPU (backend {m['_backend']})")
+    need = int(m["stack"].get("min_vram_mb", 11000))
+    if m["_backend"] == "cuda":
+        g = sh(["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader,nounits"])
+        if g.returncode:
+            line("fail", "nvidia-smi", "not found or no GPU", "Install the NVIDIA driver (sudo).")
+        else:
+            name, drv, mem = [x.strip() for x in g.stdout.splitlines()[0].split(",")]
+            line("ok" if int(mem) >= need else "fail", f"{name}, driver {drv}, {int(mem) // 1024} GB", f"profile {m['stack']['profile']} needs {need // 1024} GB")
+    elif m["_backend"] == "cpu":
+        line("warn", "no GPU backend", "backend cpu: every model runs on the processor or not at all (README, Backends)")
+    else:
+        c = gpu.card(m["_backend"])
+        if c is None:
+            line("fail", f"{m['_backend']} card", "its memory cannot be read", "Install the vendor tool for the backend (README, Backends).")
+        else:
+            line("ok" if c["total_mb"] >= need else "fail", f"{c['name']}, {c['total_mb'] // 1024} GB (read with {c['reader']})",
+                 f"profile {m['stack']['profile']} needs {need // 1024} GB; untested backend")
+
+    print("Engines")
+    for n, e in m["engines"].items():
+        b = engine_bin(m, n)
+        if not b.exists() and e.get("optional"):
+            line("n/a", f"{n} {e['version']}", f"optional, not built (stack fetch {n})")
+            continue
+        if not b.exists():
+            line("fail", f"{n} {e['version']}", f"missing {b}", f"stack fetch {n}" if not e.get("package") else f"sudo pacman -S {e['package']}  (or paru)")
+            continue
+        if e.get("package"):
+            q = sh(["pacman", "-Q", e["package"]]).stdout.strip()
+            line("ok" if e["version"] in q else "fail", f"{n} {e['version']}", q or "package not found", f"install {e['package']} {e['version']}")
+        else:
+            line("ok", f"{n} {e['version']}", str(b))
+
+    print("Models")
+    cache = p(m, "generated/.hashes.json")
+    known = json.loads(cache.read_text()) if cache.exists() else {}
+    for n, x in m["models"].items():
+        path = model_path(m, n)
+        if archive_removed(m, n):
+            line("ok", n, f"unpacked in {x['extract']}, archive removed")
+            continue
+        if not path.exists():
+            if x.get("optional"):
+                line("n/a", f"{n}", f"optional, not downloaded ({x.get('license_label', 'see the manifest')}); stack fetch {n}")
+                continue
+            line("fail", f"{n}", f"MISSING {path.relative_to(m['_root'])}", f"stack fetch {n}")
+            continue
+        st = path.stat()
+        if st.st_size != x["size"]:
+            line("fail", f"{n}", f"size {st.st_size}, manifest says {x['size']}", f"stack fetch {n}  (after deleting the bad file)")
+            continue
+        stamp = f"{st.st_size}:{int(st.st_mtime)}"
+        if deep or known.get(str(path), {}).get("stamp") != stamp:  # new or changed file: hash it once
+            known[str(path)] = {"stamp": stamp, "sha256": sha256(path)}
+        if known[str(path)]["sha256"] != x["sha256"]:
+            line("fail", f"{n}", "checksum differs from the manifest", f"stack fetch {n}  (after deleting the bad file)")
+            continue
+        if x.get("extract") and not unpacked(m, n):
+            line("fail", f"{n}", f"not unpacked ({x['extract']})", f"stack fetch {n}")
+            continue
+        line("ok", n, f"{x['size'] / 1e9:.1f} GB")
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps(known, indent=1))
+
+    print("Generated files")
+    before = len(fails)
+    for path, text in rendered(m).items():
+        if not path.exists():
+            line("fail", path.name, "not generated", "stack install")
+        elif path.read_text() != text:
+            line("fail", path.name, "differs from the template (edited by hand, or install not run)", "stack install")
+        elif path.parent.name == "systemd" and not ((UNIT_DIR / path.name).is_symlink() and (UNIT_DIR / path.name).resolve() == path):
+            line("fail", path.name, f"{UNIT_DIR / path.name} is not linked to it", "stack install")
+    if len(fails) == before:
+        line("ok", "templates and units match")
+
+    print("Services")
+    for n, s in m["services"].items():
+        if s.get("retired"):
+            line("n/a", n, "retired")
+            continue
+        st, why = service_health(m, n, s)
+        line("fail" if st == "down" else st, f"{n}", why, f"stack up {n}; then stack status")
+
+    print("Reachability")
+    host = m["stack"]["host"]
+    probe = m.get("doctor", {}).get("docker_probe")
+    for n, s in m["services"].items():
+        if not s.get("lan") or s.get("retired"):
+            continue
+        port = s["port"]
+        line("ok" if tcp_ok(host, port) else "fail", f"{n} on {host}:{port}", "from this machine's LAN address")
+        if probe and shutil.which("docker") and s.get("docker", True):  # docker = false: no container uses it
+            r = sh(["docker", "exec", probe, "python3", "-c",
+                    f"import socket,sys;s=socket.socket();s.settimeout(3);sys.exit(s.connect_ex(('{host}',{port})))"])
+            if "No such container" in r.stderr or "is not running" in r.stderr:
+                line("warn", f"{n} from Docker", f"probe container {probe} not running")
+            else:
+                line("ok" if r.returncode == 0 else "fail", f"{n} from Docker ({probe})", "",
+                     f"sudo ufw allow from 172.16.0.0/12 to any port {port} proto tcp")
+
+    print("Disk")
+    du = shutil.disk_usage(m["_root"] if m["_root"].exists() else Path.home())
+    pct = du.free / du.total
+    line("ok" if pct >= 0.10 else "fail", f"{du.free / 1e9:.0f} GB free ({pct:.0%})", "", "stack reclaim --list")
+
+    if fails:
+        print(f"\n{RED}{len(fails)} problem(s).{END} To fix:")
+        for f in dict.fromkeys(fixes):
+            print(f"  {f}")
+        return 1
+    print(f"\n{GREEN}All checks passed.{END}")
+    return 0
+
+
+# ----------------------------------------------------------------- reclaim
+def du_bytes(path: Path) -> int:
+    r = sh(["du", "-sb", str(path)])  # unreadable files make du fail but it still prints the total
+    return int(r.stdout.split()[-2]) if r.stdout.split() else 0
+
+
+MODEL_SUFFIXES = (".gguf", ".bin", ".onnx", ".safetensors", ".pt", ".ftz", ".jinja")
+
+
+def model_suffixes(m: dict) -> tuple[str, ...]:
+    """The file suffixes reclaim counts as model files: the built-in ones and [reclaim] extra_suffixes of the manifest or overlay."""
+    return MODEL_SUFFIXES + tuple(m.get("reclaim", {}).get("extra_suffixes", []))
+PATH_TOKEN = re.compile(r"(?<![\w.~$}-])/(?:[\w.+@%=:,-]+/)*[\w.+@%=:,-]+")
+REL_MODELS = re.compile(r"(?<![\w])models/(?:[\w.+@%-]+/)*[\w.+@%-]+")
+
+
+def _texts_for_references(m: dict) -> list[str]:
+    """Every text that can name a model file: the llama-swap templates rendered the way `stack install` renders them (macros and
+    `{root}` and `{model:NAME}` expanded; the repo's and the overlay's), the generated files of the install, and the files that
+    were generated on this machine before this version (they stay referenced until the install replaces them)."""
+    out: list[str] = []
+    ov = m.get("_overlay")
+    folders = [HERE / "templates"] + ([Path(ov) / "templates", Path(ov) / "llama-swap"] if ov else [])
+    for f in sorted(f for d in folders if d.is_dir() for f in d.rglob("*")):
+        if f.is_file() and f.suffix in (".yaml", ".yml", ".service", ".socket", ".timer"):
+            try:
+                raw = f.read_text()
+            except (OSError, UnicodeDecodeError):
+                continue
+            try:
+                out.append(render(m, raw, 8090))
+            except (KeyError, SystemExit):   # a placeholder for something not in the manifest: fall back to the root alone
+                out.append(raw.replace("{root}", str(m["_root"])))
+    try:
+        out += list(rendered(m).values())
+    except (KeyError, OSError):
+        pass
+    gen = p(m, "generated")
+    if gen.is_dir():
+        for f in sorted(gen.rglob("*")):
+            if f.is_file() and f.suffix in (".yaml", ".yml", ".service", ".socket", ".timer") and f.stat().st_size < 2_000_000:
+                try:
+                    out.append(f.read_text())
+                except (OSError, UnicodeDecodeError):
+                    pass
+    return out
+
+
+def referenced_paths(m: dict) -> set[str]:
+    """Absolute paths that something in the stack uses: a path in a rendered llama-swap command or macro, a manifest model (and the
+    folder it unpacks to), or a `models/...` path in a service script (run.sh, config). A folder in the set covers everything in it.
+    Both the path as written and its resolved form are kept, so a symlink and its target both count."""
+    refs: set[str] = set()
+
+    def add(path: str):
+        path = os.path.normpath(path)
+        refs.add(path)
+        refs.add(os.path.realpath(path))
+
+    for text in _texts_for_references(m):
+        for tok in PATH_TOKEN.findall(text):
+            add(tok)
+    for n, x in m["models"].items():
+        mp = model_path(m, n)
+        add(str(mp))
+        if x.get("extract"):
+            add(str(mp.parent / x["extract"]))
+    svc = HERE / "services"
+    if svc.is_dir():
+        for f in sorted(svc.rglob("*")):
+            if (f.is_file() and f.suffix in (".sh", ".py", ".toml", ".env", ".example", ".yml", ".yaml", "") and f.stat().st_size < 400_000
+                    and not any(part in (".venv", ".venv-gpu", "__pycache__", "tests", "static") for part in f.parts)):
+                try:
+                    text = f.read_text()
+                except (OSError, UnicodeDecodeError):
+                    continue
+                for rel in REL_MODELS.findall(text):
+                    add(str(m["_root"] / rel))
+    # The stack root and its models folder name everything, which would make everything "used": never count them as references.
+    models_dir = os.path.normpath(str(p(m, "models")))
+    root = os.path.normpath(str(m["_root"]))
+    return {r for r in refs if not (models_dir == r or models_dir.startswith(r + "/") or root == r)}
+
+
+def is_referenced(path: Path, refs: set[str]) -> bool:
+    """True when the path is in the set, a parent folder of it is, or (for a folder) something inside it is."""
+    for cand in {os.path.normpath(str(path)), os.path.realpath(str(path))}:
+        probe = cand
+        while True:
+            if probe in refs:
+                return True
+            parent = os.path.dirname(probe)
+            if parent == probe:
+                break
+            probe = parent
+        if os.path.isdir(cand) and any(r.startswith(cand + "/") for r in refs):
+            return True
+    return False
+
+
+def unreferenced_model_items(m: dict, refs: set[str]) -> list[dict]:
+    """Model files and whole model folders under models/ that nothing uses. A model folder with nothing referenced inside it is one item
+    (a folder that only holds model folders is split into them); in a folder that is partly used, each unused model file is its own item."""
+    items: list[dict] = []
+    models = p(m, "models")
+    sfx = model_suffixes(m)
+
+    def folder_has_model_file(d: Path) -> bool:
+        return any(f.is_file() and not f.is_symlink() and f.suffix in sfx for f in d.rglob("*"))
+
+    def walk(d: Path, depth: int):
+        try:
+            entries = sorted(d.iterdir())
+        except OSError:
+            return
+        for e in entries:
+            if e.is_symlink():
+                continue
+            if e.is_dir():
+                if depth >= 1 and not is_referenced(e, refs):
+                    direct = any(f.is_file() and f.suffix in sfx for f in e.iterdir())
+                    if not direct and any(c.is_dir() and not c.is_symlink() and folder_has_model_file(c) for c in e.iterdir()):
+                        walk(e, depth + 1)   # a folder of model folders (qwen4-35b-a3b): each model folder is its own item
+                    elif folder_has_model_file(e):
+                        items.append({"what": str(e), "bytes": du_bytes(e), "why": "no stack service loads anything in this folder", "rm": [str(e)],
+                                      "keys": [f"/{e.name}/", f"/{e.name}\"", e.name + "'"]})
+                    continue
+                walk(e, depth + 1)
+            elif e.suffix in sfx and not is_referenced(e, refs):
+                items.append({"what": str(e), "bytes": e.stat().st_size, "why": "no stack service loads it", "rm": [str(e)],
+                              "keys": [e.name, f"/{e.parent.name}/", f"/{e.parent.name}\"", e.parent.name + "'"]})
+
+    if models.is_dir():
+        walk(models, 0)
+    return items
+
+
+def reclaim_items(m: dict) -> list[dict]:
+    items: list[dict] = []
+    # A manifest model still in an old folder (not moved yet) is in use: match on name and size.
+    stack_files = {(x["file"], x["size"]) for x in m["models"].values()} | {(x.get("hf_file", x["file"]), x["size"]) for x in m["models"].values()}
+    rc = m.get("reclaim", {})
+    refs = referenced_paths(m)
+    # model files and folders no service uses (llama-swap commands, manifest, service scripts)
+    items += unreferenced_model_items(m, refs)
+    # old folders still scanned (files moved out of the stack): a file is in use only when the manifest names it
+    used = {model_path(m, n).resolve() for n in m["models"] if model_path(m, n).exists()}
+    for d in [Path(os.path.expanduser(x)) for x in rc.get("scan", [])]:
+        if not d.exists():
+            continue
+        for f in sorted(d.rglob("*")):
+            if f.is_file() and not f.is_symlink() and f.resolve() not in used and (f.name, f.stat().st_size) not in stack_files \
+                    and f.suffix in model_suffixes(m) and not is_referenced(f, refs):
+                items.append({"what": str(f), "bytes": f.stat().st_size, "why": "no stack service loads it", "rm": [str(f)],
+                              "keys": [f.name, f"/{f.parent.name}/", f"/{f.parent.name}\"", f.parent.name + "'"]})
+    # Hugging Face cache repos not kept
+    hub = Path.home() / ".cache/huggingface/hub"
+    keep = {"models--" + k.replace("/", "--") for k in m.get("hf_cache", {}).get("keep", [])}
+    if hub.exists():
+        for repo in sorted(hub.glob("models--*")):
+            if repo.name not in keep:
+                b = du_bytes(repo)
+                if b > 50e6:
+                    items.append({"what": f"HF cache {repo.name[8:].replace('--', '/')}", "bytes": b,
+                                  "why": "Hugging Face cache, not kept by any service (check other projects)",
+                                  "cmd": f"hf cache delete {repo.name[8:].replace('--', '/')}  (or rm -rf {repo})", "rm": [str(repo)],
+                                  "keys": [repo.name[8:].replace("--", "/")]})
+    for name, path, cmd in [("paru build cache", "~/.cache/paru", "paru -Sccd  (keeps nothing built; packages stay installed)"),
+                            ("uv cache, unused entries", "~/.cache/uv", "uv cache prune"),
+                            ("pacman package cache", "/var/cache/pacman/pkg", "sudo paccache -rk1  (keeps the newest version of each package)")]:
+        path = Path(os.path.expanduser(path))
+        if path.exists():
+            items.append({"what": name, "bytes": du_bytes(path), "why": "cache", "cmd": cmd})
+    for x in rc.get("extra", []):
+        path = Path(os.path.expanduser(x["path"]))
+        if path.exists():
+            items.append({"what": str(path), "bytes": du_bytes(path), "why": x["why"], "rm": [str(path)]})
+    items.sort(key=lambda i: -i["bytes"])
+    for i, it in enumerate(items, 1):
+        it["id"] = i
+    return items
+
+
+def text_corpus() -> dict[str, str]:
+    """Small text files under the home folder (scripts, configs, units), to see what mentions an item."""
+    out: dict[str, str] = {}
+    skip = SKIP | {"archive", "Downloads", "Videos", "Pictures", "Music"}
+    for dirpath, dirs, files in os.walk(Path.home()):
+        dirs[:] = [d for d in dirs if (d not in skip and not d.startswith(".")) or d == ".config"]
+        for f in files:
+            fp = Path(dirpath) / f
+            if fp.suffix in (".log", ".jsonl", ".txt", ".md") or "bak" in f:
+                continue  # logs and notes mention things that are not used
+            try:
+                if fp.stat().st_size < 400_000:
+                    out[str(fp)] = fp.read_text(errors="strict")
+            except (OSError, UnicodeDecodeError):
+                continue
+    return out
+
+
+def mentioned_in(corpus: dict[str, str], keys: list[str], exclude: str = "") -> list[str]:
+    home = str(Path.home()) + "/"
+    hits = [f.replace(home, "~/") for f, t in corpus.items() if any(k and k in t for k in keys) and not (exclude and f.startswith(exclude))]
+    return sorted(hits)[:4]
+
+
+def cmd_reclaim(m: dict, apply: list[str]) -> int:
+    items = reclaim_items(m)
+    if not apply:
+        corpus = text_corpus()
+        for it in items:
+            if it.get("keys"):
+                it["refs"] = mentioned_in(corpus, it["keys"], str(m["_root"]))
+    if not apply:
+        total = 0
+        for it in items:
+            total += it["bytes"]
+            print(f"{it['id']:>3}  {it['bytes'] / 1e9:7.1f} GB  {it['what']}\n       {DIM}{it['why']}; {it.get('cmd', 'delete')}{END}")
+            if it.get("refs"):
+                print(f"       {YELLOW}mentioned in: {', '.join(it['refs'])}{END}")
+        print(f"\n{total / 1e9:.1f} GB listed. Nothing deleted. Delete chosen items with: stack reclaim --apply ID ...")
+        return 0
+    chosen = {int(a) for a in apply}
+    refs = referenced_paths(m)
+    for it in items:
+        if it["id"] not in chosen:
+            continue
+        if it.get("rm"):
+            for path in it["rm"]:
+                if is_referenced(Path(path), refs):   # a second look at delete time: never remove what a template, the manifest or a service uses
+                    print(f"{RED}refused{END} {path}: something in the stack uses it (stack refs {path})")
+                    return 1
+            for path in it["rm"]:
+                print(f"delete {path}")
+                (shutil.rmtree if Path(path).is_dir() else os.remove)(path)
+        else:
+            c = it["cmd"].split("  (")[0]
+            if c.startswith("sudo"):
+                print(f"run yourself (needs sudo): {c}")
+                continue
+            print(f"run {c}")
+            subprocess.run(c, shell=True)
+    return 0
+
+
+# -------------------------------------------------------------------- refs
+SKIP = {".cache", ".git", "node_modules", ".venv", "venv", "models", "__pycache__", ".npm", ".cargo", ".rustup", "site-packages", ".local"}
+
+
+def cmd_refs(paths: list[str]) -> int:
+    targets = [os.path.expanduser(x).rstrip("/") for x in paths]
+    pats = [t for t in targets] + [t.replace(str(Path.home()), "~") for t in targets] + [t.replace(str(Path.home()), "%h") for t in targets]
+    roots = [Path.home()]
+    hits = 0
+    for root in roots:
+        for dirpath, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in SKIP and not d.startswith(".") or d in (".config",)]
+            for f in files:
+                fp = Path(dirpath) / f
+                try:
+                    if fp.stat().st_size > 2_000_000:
+                        continue
+                    text = fp.read_text(errors="strict")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                for t in pats:
+                    if t in text:
+                        n = text.count(t)
+                        print(f"{fp}  ({n}x {t})")
+                        hits += 1
+                        break
+    cron = sh(["crontab", "-l"]).stdout if shutil.which("crontab") else ""
+    for t in pats:
+        if t in cron:
+            print(f"crontab  ({t})")
+            hits += 1
+    print(f"{hits} file(s) mention {', '.join(targets)}")
+    return 0
+
+
+# ---------------------------------------------------------------- settings
+def cmd_asr_setting(cmd: str, rest: list[str]) -> int:
+    """Show or set one ASR setting in settings.toml. asr_preload.py reads the file on every poll, so nothing restarts."""
+    key = {"asr-mode": "asr_mode", "asr-refresh-at": "asr_refresh_at", "asr-refresh-until": "asr_refresh_until"}[cmd]
+    if not rest:
+        s = stack_settings.load()
+        print(s[key])
+        if key == "asr_mode":
+            print(f"{DIM}on-demand: models load on the first request and unload by their ttl. always-on: the ASR pair stays loaded "
+                  f"and is refreshed every night at {s['asr_refresh_at']} (until {s['asr_refresh_until']}).{END}")
+        return 0
+    value = rest[0]
+    if key == "asr_mode" and value not in stack_settings.MODES:
+        print(f"{RED}Stop:{END} the mode is on-demand or always-on, not {value}.")
+        return 2
+    if key != "asr_mode":
+        if not stack_settings.valid_time(value):
+            print(f"{RED}Stop:{END} the time is HH:MM in 24 hour local time, for example 03:30.")
+            return 2
+        s = stack_settings.load()
+        start, end = (value, s["asr_refresh_until"]) if key == "asr_refresh_at" else (s["asr_refresh_at"], value)
+        if stack_settings.minutes(end) <= stack_settings.minutes(start):
+            print(f"{RED}Stop:{END} the refresh must start before it ends, and both inside one night ({start} to {end}).")
+            return 2
+    stack_settings.set_value(key, value)
+    print(f"{key} = {value} (saved in {stack_settings.path()}). The preloader picks it up within seconds. No restart needed.")
+    return 0
+
+
+# ------------------------------------------------------------------ export
+def cmd_export(m: dict, what: str) -> int:
+    if what != "texzel":
+        print("only `stack export texzel` exists")
+        return 2
+    host = m["stack"]["host"]
+    prefix = m["texzel"].get("prefix", "box")
+    out = ["# Generated by `stack export texzel`. Paste into Texzel's config.yaml under endpoints:"]
+    for role, e in m["texzel"]["endpoints"].items():
+        s = m["services"][e["service"]]
+        out += [f"- name: {prefix}-{role}", f"  protocol: {e['protocol']}", f"  url: http://{host}:{s['port']}{e.get('path', '')}",
+                f"  model: {e['model']}", f"  pool: {prefix}-gpu", "  local: true",
+                "  plain_http_lan: box on this LAN until the encrypted link is on (docs/MTLS.md)"]  # Texzel refuses plain http without a label
+    print("\n".join(out))
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    m = load()
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "install":
+        return cmd_install(m, "--dry-run" in rest)
+    if cmd == "fetch":
+        return cmd_fetch(m, rest)
+    if cmd == "up":
+        return cmd_up(m, rest)
+    if cmd == "down":
+        names = [a for i, a in enumerate(rest) if not a.startswith("--") and (i == 0 or rest[i - 1] != "--wait")]
+        if any(m["services"][n].get("kind") == "llama-swap" for n in (names or m["services"]) if n in m["services"]) \
+                and render_guard(m, rest):
+            return 1
+        return cmd_down(m, names)
+    if cmd == "restart":
+        return cmd_restart(m, rest)
+    if cmd == "unload":
+        return cmd_unload(m, rest)
+    if cmd == "status":
+        return cmd_status(m)
+    if cmd == "check":
+        return cmd_check(m)
+    if cmd == "update":
+        return cmd_update(m, rest)
+    if cmd == "doctor":
+        return cmd_doctor(m, "--deep" in rest)
+    if cmd == "reclaim":
+        if "--apply" in rest:
+            return cmd_reclaim(m, rest[rest.index("--apply") + 1:])
+        return cmd_reclaim(m, [])
+    if cmd == "refs":
+        return cmd_refs(rest)
+    if cmd in ("asr-mode", "asr-refresh-at", "asr-refresh-until"):
+        return cmd_asr_setting(cmd, rest)
+    if cmd == "export":
+        return cmd_export(m, rest[0] if rest else "")
+    if cmd == "backend":
+        c = gpu.card(m["_backend"])
+        chosen = stack_settings.load()["backend"]
+        print(f"{m['_backend']} ({'found on PATH' if chosen == 'auto' else 'set in settings.toml'})")
+        print(f"card: {c['name']}, {c['used_mb']}/{c['total_mb']} MiB used (read with {c['reader']})" if c else "card: none read")
+        return 0
+    print(f"unknown command {cmd}\n{__doc__}")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

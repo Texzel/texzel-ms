@@ -1,0 +1,37 @@
+# mTLS front for llama-swap (WP-SEC7). Not a stack service: a Docker container, see docs/MTLS.md.
+#
+# Listens on 8443 with TLS 1.3 only. A client with no certificate from the box link CA gets a TLS error
+# and never reaches llama-swap. llama-swap listens on 127.0.0.1:8090 after the cut over, and this
+# container runs on the host network so it can reach it.
+#
+# There is no `log` block on purpose. Without it Caddy writes no access log, so the box keeps no record of
+# which file or text a call carried. Caddy's own messages (errors, failed handshakes) go to stderr.
+{
+	admin off
+	auto_https off
+	servers {
+		protocols h1 h2
+		# Client auth turns on Caddy's strict SNI to Host check. Clients reach the box by IP, and TLS sends no SNI for an IP,
+		# so every request failed with 421. There is one site and one TLS policy here, so the check protects nothing.
+		strict_sni_host insecure_off
+	}
+}
+
+:8443 {
+	bind {$MTLS_BIND:0.0.0.0}
+
+	tls /certs/server.pem /certs/server.key {
+		protocols tls1.3 tls1.3
+		client_auth {
+			mode require_and_verify
+			trust_pool file {
+				pem_file /certs/ca.pem
+			}
+		}
+	}
+
+	# Long jobs: no response timeout, and no buffering of streamed answers.
+	reverse_proxy 127.0.0.1:8090 {
+		flush_interval -1
+	}
+}

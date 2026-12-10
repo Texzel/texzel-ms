@@ -1,0 +1,9 @@
+# Patches for llama.cpp, applied to its source by scripts/apply-patches (scripts/build-llama runs it). Written against b12855.
+# 0001: upstream PR #33256 (open on 2026-11-30, https://github.com/ggml-org/llama.cpp/pull/33256), "ggml : use a separate host
+# weight copy for each split". Without it the inkling2_loop graph (Inkling-2-Mini and its fine tunes) asks for a CUDA compute
+# buffer of about 7 to 8 GB whenever -ub is 29 or more with experts on the CPU (issue #32910), which leaves no room on the
+# 12 GB card. The probe is a function the patch adds: once upstream has it, the patch is reported as unneeded and the engine
+# goes back to a prebuilt release.
+revision=9a278b02b83d476d7c9758c8c91e32392f896e66
+tag=b12855
+patch=0001-sched-host-weight-copy-per-split.patch|ggml/src/ggml-backend.cpp|ggml_backend_sched_is_host_weight

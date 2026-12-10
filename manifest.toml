@@ -1,0 +1,379 @@
+# texzel-ms manifest: every engine, model and service of the stack.
+#
+# Paths are relative to stack.root unless they start with / or ~.
+# Placeholders in templates and service fields:
+#   {root}            the stack root
+#   {engine:NAME}     the engine's main binary
+#   {libs:NAME}       the engine's LD_LIBRARY_PATH
+#   {model:NAME}      the model file's absolute path
+#   {svc:NAME}        the service's folder
+#   {port}            the service's port
+# In an engine's keys, {backend} is the GPU backend in use (scripts/gpu.py: cuda, rocm, vulkan, sycl or cpu).
+# `stack install` renders templates/ into generated/ and links the units into ~/.config/systemd/user. Edit this file and templates/,
+# never generated/. Your own machine's values and parts go in stack.local.toml or an overlay folder (scripts/overlay.py), never here.
+
+[stack]
+root = "~/stack"
+# Address other machines and containers use to reach the stack. Set your LAN address in stack.local.toml.
+host = "127.0.0.1"
+profile = "12gb"
+version = 3 # `stack update` shows the move; bump it to ship a change that touches no unit
+min_vram_mb = 11000
+
+[doctor]
+# A running container to test reachability from Docker (the firewall treats containers separately). Empty: no Docker check.
+docker_probe = ""
+
+[reclaim]
+# Old model folders to scan for files no service loads.
+scan = []
+# More file suffixes that count as model files (the built-in list is in bin/stack, MODEL_SUFFIXES).
+extra_suffixes = []
+
+# ---------------------------------------------------------------- backends
+# PyTorch wheels per GPU backend, for the services whose requirements name torch (speakers, preprocess). cuda takes the default
+# PyPI wheels. Check https://pytorch.org for the current ROCm index before you install on an AMD card.
+[backends.rocm]
+torch_index = "https://download.pytorch.org/whl/rocm6.4"
+
+[backends.sycl]
+torch_index = "https://download.pytorch.org/whl/xpu"
+
+[backends.vulkan]
+torch_index = "https://download.pytorch.org/whl/cpu"   # PyTorch has no Vulkan wheels: the Python services run on the processor
+
+[backends.cpu]
+torch_index = "https://download.pytorch.org/whl/cpu"
+
+# ---------------------------------------------------------------- engines
+[engines.llama-swap]
+# v278 since 2026-11-30. Backend independent (it starts the other engines).
+version = "v278"
+url = "https://github.com/mostlygeek/llama-swap/releases/download/v278/llama-swap_278_linux_amd64.tar.gz"
+path = "engines/llama-swap/v278"
+bin = "llama-swap"
+
+[engines.llama-b12855]
+# llama.cpp b12855 built from source with patches/llama.cpp (PR #33256: the compute buffer fix of issue #32910). A static build for
+# the machine it is built on (`stack fetch llama-b12855`; scripts/build-llama picks the ggml backend from STACK_BACKEND: CUDA,
+# Vulkan, HIP for ROCm, SYCL, or the processor). The engine of gemma4-e4b, bge-m3 and bge-reranker.
+version = "b12855"
+git = "https://github.com/ggml-org/llama.cpp.git"
+patches = "patches/llama.cpp"
+build = "{repo}/scripts/build-llama ."
+path = "engines/llama.cpp-src/b12855"
+bin = "build-{backend}/bin/llama-server"
+
+[engines.crispasr]
+# v0.8.57 since 2026-12-09: on the public references it gave the same text, CER/WER (en 2.4/5.9, ar hint 4.7) and token confidences
+# (within 0.002) as v0.8.54, at RTF 0.020 instead of 0.037 and 4.0 s load instead of 5.5 s. It also runs Cohere Transcribe 2 (backend
+# cohere_v2). CUDA: the upstream release build (CUDA 13). Every other backend builds the same tag from source with the ggml backend
+# of the machine (scripts/build-crispasr, no patches): untested.
+version = "v0.8.57"
+url = "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.57/crispasr-linux-x86_64-cuda13.tar.gz"
+path = "engines/crispasr/v0.8.57"
+bin = "crispasr-linux-x86_64-cuda13/crispasr"
+
+[engines.crispasr.backends.rocm]
+git = "https://github.com/CrispStrobe/CrispASR.git"
+build = "{repo}/scripts/build-crispasr --no-patches ."
+path = "engines/crispasr-src/v0.8.57"
+bin = "build-{backend}/bin/crispasr"
+
+[engines.crispasr.backends.vulkan]
+git = "https://github.com/CrispStrobe/CrispASR.git"
+build = "{repo}/scripts/build-crispasr --no-patches ."
+path = "engines/crispasr-src/v0.8.57"
+bin = "build-{backend}/bin/crispasr"
+
+[engines.crispasr.backends.sycl]
+git = "https://github.com/CrispStrobe/CrispASR.git"
+build = "{repo}/scripts/build-crispasr --no-patches ."
+path = "engines/crispasr-src/v0.8.57"
+bin = "build-{backend}/bin/crispasr"
+
+[engines.crispasr.backends.cpu]
+git = "https://github.com/CrispStrobe/CrispASR.git"
+build = "{repo}/scripts/build-crispasr --no-patches ."
+path = "engines/crispasr-src/v0.8.57"
+bin = "build-{backend}/bin/crispasr"
+
+[engines.crispasr-topk]
+# v0.8.54 built from source with patches/crispasr (compact CTC logits: logits_format=topk), for omniasr. `stack fetch` skips it
+# unless named (`stack fetch crispasr-topk`, built on the machine for its backend; scripts/build-crispasr).
+optional = true
+version = "v0.8.54"
+git = "https://github.com/CrispStrobe/CrispASR.git"
+patches = "patches/crispasr"
+build = "{repo}/scripts/build-crispasr ."
+path = "engines/crispasr-src/v0.8.54"
+bin = "build-{backend}/bin/crispasr"
+
+# ----------------------------------------------------------------- models
+# role decides the folder: models/<role>/<file>
+[models.gemma4-e4b]
+role = "llm"
+file = "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf"
+hf = "unsloth/gemma-4-E4B-it-qat-GGUF"
+size = 4215695776
+sha256 = "df0fd4ee07072c607c29a0a1cb4f98918426cca12f45a2776bdd6ee6d09a4de3"
+
+[models.cohere-transcribe]
+role = "speech"
+file = "cohere-transcribe-q8_0.gguf"
+hf = "cstr/cohere-transcribe-03-2026-GGUF"
+size = 2423803776
+sha256 = "e725a5ec9b5b9c0b7aba07b071753cae9b39ec3fbaf9f6a622c6810d5a11e3f4"
+
+[models.cohere-transcribe-2]
+# Cohere Transcribe 2.0 (2.15B, Apache 2.0), Q4_K with Q5_K layers, served by CrispASR v0.8.57 (backend cohere_v2). On the public
+# references: en CER/WER 1.7/4.7 (v1 Q8: 2.4/5.9), ar 2.9/10.1 (v1 with the hint: 4.7/14.4; omniASR 5.5/21.4), wrong script on ta/si
+# 12% (v1: 41%), token confidence on every clip, peak 1,860 MiB on an RTX 3060 (v1: 2,876). Same 14 languages as v1, so omniASR keeps
+# Tamil, Sinhala and the rest.
+role = "speech"
+file = "cohere-transcribe-2-q4_k-down-q5_k.gguf"
+hf = "cstr/cohere-transcribe-2.0-GGUF"
+size = 1314045920
+sha256 = "0fb90b30b175b2febd6dd1f655fe9dafa7373d34c7e35afa5e64c08440f190bb"
+
+[models.omniasr-3b]
+# omniASR CTC 3B v2 (Meta, Apache 2.0) as a Q4_K GGUF, converted from iljab/omniASR-CTC-3B-v2 by the maintainer and published on the
+# maintainer's Hugging Face account (no upstream 3B GGUF exists). The size and the hash pin the file; to use your own conversion or a
+# mirror, set `hf` or `url`, `size` and `sha256` for this model in stack.local.toml or your overlay.
+role = "speech"
+file = "omniasr-ctc-3b-v2-q4_k.gguf"
+hf = "crxssrazr93/omniASR-CTC-3B-v2-GGUF"
+source = "https://huggingface.co/iljab/omniASR-CTC-3B-v2 (converted to GGUF, Q4_K)"
+size = 2084244544
+sha256 = "f115a1317bca516a6add39421cf305ec5f7953190c60cab48e437655c199ab33"
+
+[models.fasttext-lid]
+role = "speech"
+file = "lid.176.ftz"
+url = "https://dl.fbaipublicfiles.com/fasttext/supervised-models/lid.176.ftz"
+license = "CC BY-SA 3.0"
+size = 938013
+sha256 = "8f3472cfe8738a7b6099e8e999c3cbfae0dcd15696aac7d7738a8039db603e83"
+
+# YAMNet sound tagger for services/preprocess (music, horn, traffic, TV labels). The model is Google's (tensorflow/models
+# research/audioset/yamnet, weights yamnet.h5, Apache 2.0, also Kaggle google/yamnet/1). Google publishes no ONNX file, so the
+# model is the tf2onnx conversion of the TF Hub model at jafet21/yamnetonnx (input `waveform` float32 16 kHz mono, output 0
+# `scores` [frames, 521]). Verified 2026-11-24 against Google's SavedModel (Kaggle google/yamnet/1, TF 2.x on the same 16 kHz
+# clips): max per frame score difference 2.2e-5, top 5 classes identical, so this file is Google's model and the licence is
+# Apache-2.0 (licenses/yamnet/LICENSE and NOTICE). The sha256 pins this exact file; to use an own mirror, change `url` and keep the hash.
+[models.yamnet]
+role = "speech"
+file = "yamnet.onnx"
+url = "https://huggingface.co/jafet21/yamnetonnx/resolve/main/yamnet.onnx"
+license = "Apache-2.0"
+license_files = ["licenses/yamnet/LICENSE", "licenses/yamnet/NOTICE"]
+source = "https://www.kaggle.com/models/google/yamnet (google/yamnet/1, converted with tf2onnx)"
+size = 16124200
+sha256 = "04e27fca08e7a3aea2630d1a63a51e6b437c803e0ff6e26399f80870ac251dda"
+
+# The class map is the official file of tensorflow/models at commit c14bf9ad91962cf189f9f58db2132c06247fcd53 (Apache 2.0;
+# the class names are the AudioSet ontology, CC BY-SA 4.0).
+[models.yamnet-classes]
+role = "speech"
+file = "yamnet_class_map.csv"
+url = "https://raw.githubusercontent.com/tensorflow/models/c14bf9ad91962cf189f9f58db2132c06247fcd53/research/audioset/yamnet/yamnet_class_map.csv"
+license = "Apache-2.0 (tensorflow/models), class names CC BY-SA 4.0 (AudioSet ontology)"
+license_files = ["licenses/yamnet/LICENSE", "licenses/yamnet/NOTICE"]
+size = 14096
+sha256 = "cdf24d193e196d9e95912a2667051ae203e92a2ba09449218ccb40ef787c6df2"
+
+# OPTIONAL word aligner for the router: Meta's MMS_FA (torchaudio MMS_FA bundle, wav2vec2 trained on 1,100+ languages).
+# It improves the END of English words (20 ms median against 60 ms for the default). The default word timing needs none of it:
+# omniASR CTC self alignment (texzel-sr) is Apache 2.0 and already loaded.
+# LICENCE: CC BY-NC 4.0, NON COMMERCIAL USE ONLY ("Published by the authors of Scaling Speech Technology to 1,000+ Languages
+# under CC BY NC 4.0", torchaudio source). It is never bundled, never fetched by a plain `stack fetch` (optional = true) and
+# off until you set MMS_ALIGN=1 on the router. The router refuses word_timing=mms plainly while it is off or the file is absent.
+# The aligner service that serves it (llama-swap model `mms-align`, POST /v1/align) is not part of this repo yet.
+[models.mms-fa]
+role = "align"
+file = "mms-fa.pt"
+url = "https://dl.fbaipublicfiles.com/mms/torchaudio/ctc_alignment_mling_uroman/model.pt"
+optional = true
+license = "CC BY-NC 4.0"
+license_label = "Non-commercial use only (CC BY-NC 4.0)"
+non_commercial = true
+bundled = false
+source = "https://pytorch.org/audio/stable/generated/torchaudio.pipelines.MMS_FA.html (Scaling Speech Technology to 1,000+ Languages, Meta)"
+size = 1262047414
+sha256 = "20ef12963ab4924bef49ac4fc7f58ad5da2ee43b2c11bc8c853c9b90ecdbc680"
+
+# OPTIONAL English speech model for processor only setups (PROFILE=cpu-english on the router, services/parakeet): NVIDIA Parakeet
+# TDT 0.6B v2, int8, as packed by sherpa-onnx (archive of encoder, decoder, joiner and tokens; `stack fetch` unpacks it beside the
+# archive). LICENCE: CC BY 4.0, commercial use allowed, CREDIT REQUIRED (CREDITS.md).
+# A plain `stack fetch` never downloads it (optional = true): `stack fetch parakeet-tdt-v2-int8`.
+# The archive may be deleted once the folder is unpacked: doctor then says "archive removed" and fetch downloads nothing.
+[models.parakeet-tdt-v2-int8]
+role = "speech"
+file = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2"
+url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2"
+optional = true
+extract = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
+extract_check = "encoder.int8.onnx"
+license = "CC BY 4.0"
+license_label = "CC BY 4.0 (credit required)"
+credit = "Parakeet TDT 0.6B v2 by NVIDIA, licensed under CC BY 4.0 (https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2). Converted to int8 ONNX by the sherpa-onnx project."
+download = "optional download"
+bundled = false
+source = "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2 (int8 ONNX: https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)"
+size = 482440461
+sha256 = "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714"
+
+[models.bge-m3]
+role = "embed"
+file = "bge-m3-q8_0.gguf"
+hf = "ggml-org/bge-m3-Q8_0-GGUF"
+size = 634553760
+sha256 = "aa473d51f451a22f0fcf39ba3330c14bed38a385712b1113440f69df4047a173"
+
+[models.bge-reranker]
+role = "rerank"
+file = "bge-reranker-v2-m3-Q8_0.gguf"
+hf = "gpustack/bge-reranker-v2-m3-GGUF"
+size = 635676416
+sha256 = "a43c7c9b11a4c1517e5bf95151960e1621d1b72f7a493364b01e386cf1aaa1d3"
+
+# Models kept in the Hugging Face cache by Python services (not files under models/).
+[hf_cache]
+keep = [
+  "pyannote/speaker-diarization-community-1",  # speakers service
+  "Revai/reverb-diarization-v2",                # the speakers service's --speaker-model reverb option
+]
+
+# --------------------------------------------------------------- services
+[services.llama-swap]
+description = "llama-swap: speech, text, embed and rerank models behind one port"
+kind = "llama-swap"
+template = "templates/llama-swap/llama-swap.yaml"
+dir = "services/llama-swap"
+listen = "0.0.0.0"
+port = 8090
+health = "/health"
+lan = true
+
+[services.router]
+# Not a systemd unit: llama-swap starts it as model "auto". Listed so its files move and are checked.
+# The one speech API: /v1/audio/transcriptions (chunks), /v1/transcribe, /v1/speakers, /v1/jobs/<id>/cancel, /health.
+# Runs in services/router/.venv (fastText, numpy, av; no GPU libraries). The router itself is the texzel-sr package (its own repo): this
+# folder keeps only the stack's plugin (box_plugin.py, leases.py, run.sh), which run.sh loads through ROUTER_PLUGINS.
+description = "Speech API: language routing (English to cohere, the rest to omniasr), long recordings, translation, speaker turns, health"
+dir = "services/router"
+managed_by = "llama-swap"
+model = "auto"   # the llama-swap model id when it is not the service name; `stack update` unloads it when its code changed
+venv = "services/router/.venv"
+# texzel-trl (Tamil transliteration) and texzel-sr (the router) are pinned by their release tags. An existing venv is not rebuilt:
+# `uv pip install` the same two lines into it (README, "The speech API"), then `bin/stack restart`.
+requirements = ["fasttext-wheel", "numpy", "av", "texzel-trl @ git+https://github.com/Texzel/texzel-trl.git@v0.1.0",
+                "texzel-sr @ git+https://github.com/Texzel/texzel-sr.git@v0.2.0"]
+
+[services.preprocess]
+# Not a systemd unit: llama-swap starts it as model "preprocess". Silero VAD, YAMNet labels and SNR per chunk (CPU).
+description = "Speech detection: speech regions, sound labels, SNR"
+dir = "services/preprocess"
+managed_by = "llama-swap"
+venv = "services/preprocess/.venv"
+requirements = ["torch", "silero-vad", "onnxruntime", "numpy", "av"]
+
+[services.parakeet]
+# Not a systemd unit: llama-swap starts it as model "parakeet" (CPU group, no gpu-guard, no GPU, no queue lease). OPTIONAL: it only
+# answers when the router runs with PROFILE=cpu-english and the model was fetched (`stack fetch parakeet-tdt-v2-int8`).
+# OpenAI shaped /v1/audio/transcriptions with words and times, CrispASR shaped /inference. sherpa-onnx is pinned.
+description = "Optional CPU English speech (Parakeet TDT 0.6B v2 int8, sherpa-onnx), used by PROFILE=cpu-english"
+dir = "services/parakeet"
+managed_by = "llama-swap"
+venv = "services/parakeet/.venv"
+requirements = ["sherpa-onnx==2.0.3", "numpy", "av"]
+
+[services.parakeet-gpu]
+# Not a systemd unit: llama-swap starts it as model "parakeet-gpu" (behind gpu-guard, in the `asr` stage group). OPTIONAL, the GPU twin of
+# [services.parakeet]: the same code with PARAKEET_PROVIDER=cuda. The sherpa-onnx CUDA wheel (2.0.3+cuda12.cudnn9.onnxruntime1.28.2, CUDA 12.8 and cuDNN 9,
+# from the k2-fsa wheel list, Linux x86_64 CPython 3.12) plus the CUDA 12 runtime libraries as pip packages. CUDA only: on every
+# other backend no venv is made, and the router's fallback runs the chunk on `parakeet` (CPU).
+description = "Optional GPU English speech (Parakeet TDT 0.6B v2 int8, sherpa-onnx CUDA provider), used when PARAKEET_DEVICE allows it"
+dir = "services/parakeet"
+managed_by = "llama-swap"
+venv = "services/parakeet/.venv-gpu"
+backends = ["cuda"]
+requirements = ["--find-links=https://k2-fsa.github.io/sherpa/onnx/cuda.html", "sherpa-onnx==2.0.3+cuda12.cudnn9.onnxruntime1.28.2", "numpy", "av",
+                "nvidia-cuda-runtime-cu12", "nvidia-cublas-cu12", "nvidia-cufft-cu12", "nvidia-curand-cu12", "nvidia-cudnn-cu12>=9,<10"]
+
+[services.tts]
+# Not a systemd unit: llama-swap starts it as model "tts" (persistent `cpu` group, no VRAM): the OpenAI shaped /v1/audio/speech, the
+# catalog (services/tts/tts-catalog.toml, with hashes and licences), download on pick, the choice between Kokoro on the GPU (inside
+# the voice lease) and Piper on the CPU. Standard library only. Its models are fetched by the service (POST /v1/models/<id>/download),
+# never by `stack fetch`, and only when someone picks them.
+description = "Text to speech: /v1/audio/speech, the model catalog, download on pick, CPU and GPU voices with automatic fallback"
+dir = "services/tts"
+managed_by = "llama-swap"
+
+[services.tts-gpu]
+# Not a systemd unit: llama-swap starts it as model "tts-gpu" (behind gpu-guard, in the exclusive `voice` group). The same
+# code with TTS_ROLE=gpu. Only the front (`tts`) calls it, and only while a voice lease is held.
+description = "GPU role of the text to speech service (Kokoro 82M), loaded only under a voice lease"
+dir = "services/tts"
+managed_by = "llama-swap"
+
+[services.speakers]
+# Not a systemd unit: llama-swap starts it as model "speakers" (behind gpu-guard). pyannote, one job at a time.
+# Own venv (PyTorch for the backend + pyannote.audio) and own speakers.env (HF_TOKEN, mode 600, never printed or sourced).
+description = "Speaker turns for the router's POST /v1/speakers (pyannote community-1)"
+dir = "services/speakers"
+managed_by = "llama-swap"
+venv = "services/speakers/.venv"
+requirements = ["torch", "torchaudio", "pyannote.audio==4.0.4", "numpy", "av"]
+env_file = "{svc:speakers}/speakers.env"
+
+[services.asr-preload]
+# Loads the ASR group (omniasr, cohere) through llama-swap whenever the card is idle, so a memo meets a warm model. An outside client
+# of llama-swap: never starts a load while a busy hook answers or another stage runs, loads one model at a time and checks again
+# before each. Standard library only, no venv. Off until `stack asr-mode always-on`.
+description = "Warms the ASR group when the GPU is idle (llama-swap client, yields to every other request)"
+after = ["llama-swap"]
+exec = "/usr/bin/python3 {root}/scripts/asr_preload.py"
+env = { PYTHONUNBUFFERED = "1" }
+
+[services.status-check]
+# After boot and every 15 minutes, one line (OK or FAIL) in logs/status-check.log: units active and enabled, router health, idle,
+# GPU memory, linger. Exits 1 on FAIL so the unit shows failed in `systemctl --user`.
+description = "Timed stack check (units, router, idle, GPU, linger) into logs/status-check.log"
+after = ["llama-swap"]
+exec = "/usr/bin/python3 {root}/bin/stack check"
+oneshot = true
+timer = "15min"
+timer_boot = "2min"
+
+[services.dashboard]
+# Stack dashboard (services/dashboard): one page with a tab per part of the stack, read only by default. Standard library only, no venv.
+# Controls (restart) stay off until DASHBOARD_CONTROLS=1 is set in services/dashboard/dashboard.env (see dashboard.env.example); the
+# token for them is printed in `journalctl --user -u dashboard`.
+description = "Stack dashboard: GPU, llama-swap, leases, router, services, builds (read only, port 8096)"
+dir = "services/dashboard"
+exec = "/usr/bin/python3 {svc:dashboard}/dashboard.py"
+env = { PYTHONUNBUFFERED = "1" }
+env_file = "{svc:dashboard}/dashboard.env"
+after = ["llama-swap"]
+port = 8096
+health = "/health"
+lan = true
+docker = false   # a browser page, no container calls it
+
+[check]
+extra_units = []   # units started outside the manifest that must still come back at boot
+
+# ------------------------------------------------------------- Texzel export
+# `stack export texzel` writes these as config.yaml endpoints for Texzel (https://github.com/Texzel), named <prefix>-<role>.
+[texzel]
+prefix = "box"
+
+[texzel.endpoints]
+speech = { protocol = "openai-audio", service = "llama-swap", model = "auto" }
+text = { protocol = "openai-chat", service = "llama-swap", model = "gemma4-e4b" }
+preprocess = { protocol = "preprocess", service = "llama-swap", path = "/upstream/preprocess", model = "silero-vad" }
+embed = { protocol = "openai-embed", service = "llama-swap", model = "bge-m3" }
+rerank = { protocol = "openai-rerank", service = "llama-swap", model = "bge-reranker" }
+# Speaker turns (pyannote) from the router's POST /v1/speakers.
+speakers = { protocol = "diarize", service = "llama-swap", path = "/upstream/auto/v1/speakers", model = "speaker-diarization-community-1" }
