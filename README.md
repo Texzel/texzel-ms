@@ -2,30 +2,30 @@
 
 texzel-ms runs the speech and text models of a self-hosted transcription server on one GPU machine, from one manifest and one command.
 
-**The problem:** A speech server needs many models at once: speech recognition (ASR) per language, speaker turns, translation,
+A speech server needs many models at once: speech recognition (ASR) per language, speaker turns, translation,
 embeddings, text to speech. Together they do not fit on a 12 GB card. One crash or out of memory error should not take the others down.
 
-**What it does:** texzel-ms lists every engine, model and service in `manifest.toml`. It downloads and checks them, then runs them as
+texzel-ms lists every engine, model and service in `manifest.toml`. It downloads and checks them, then runs them as
 systemd user services behind [llama-swap](https://github.com/mostlygeek/llama-swap), a proxy that starts each model on demand and swaps
 groups of models on the card.
 
-**Who it is for:** People who run their own speech server on their own NVIDIA card and want it reproducible. AMD, Intel, Vulkan and
+It is for people who run their own speech server on their own NVIDIA card and want it reproducible. AMD, Intel, Vulkan and
 processor only backends are built in but untested.
 
 ## Highlights
 
-* **One port, one queue:** Every model is behind llama-swap on port 8090; one stage at a time on the card.
-* **5.4 GB peak** for a 30 minute recording with speakers and translation (RTX 3060, see Performance).
-* **A memory guard** before every GPU start: it waits, then refuses (exit 75) instead of oversubscribing the card.
-* **Pinned downloads:** Size and SHA256 for every file; `bin/stack doctor` reports drift.
-* **Safe updates:** `bin/stack update` checks the new version and goes back by itself on failure.
-* **A dashboard** on port 8096 with 24 hours of history, and a **GPU lease** that keeps the card for a voice conversation
+* Every model is behind llama-swap on one port (8090) and one queue, with one stage at a time on the card.
+* The peak is 5.4 GB for a 30 minute recording with speakers and translation (RTX 3060, see Performance).
+* A memory guard runs before every GPU start. It waits, then refuses (exit 75) instead of oversubscribing the card.
+* Downloads are pinned to a size and SHA256 for every file, and `bin/stack doctor` reports drift.
+* `bin/stack update` checks the new version and goes back by itself on failure.
+* A dashboard on port 8096 keeps 24 hours of history, and a GPU lease keeps the card for a voice conversation
   ([docs/VOICE-LEASE.md](docs/VOICE-LEASE.md)).
-* **An overlay** for your own addresses, model sources and workloads; no public file is edited ([docs/OVERLAY.md](docs/OVERLAY.md)).
+* An overlay holds your own addresses, model sources and workloads, so no public file is edited ([docs/OVERLAY.md](docs/OVERLAY.md)).
 
 ## Quick start
 
-**Needs:** The full steps, other backends included, are in [docs/SETUP.md](docs/SETUP.md).
+The full steps, other backends included, are in [docs/SETUP.md](docs/SETUP.md). You need:
 
 * Linux with systemd; `git`, `curl`, `uv`, `cmake`, a C++ compiler and `ffmpeg`.
 * Python 3.11 or newer for `bin/stack`, and 3.12 for the service venvs (`uv` fetches it).
@@ -59,12 +59,12 @@ The reply is JSON with `language`, `text`, `segments` (each with its words and t
 `rendered`. The first call loads the models, so it is slower. The routes are documented in
 [texzel-sr](https://github.com/Texzel/texzel-sr), the speech router this stack runs.
 
-**The omniASR model:** omniASR CTC 3B, the model that reads every language, has no upstream GGUF (the file format of llama.cpp and
+omniASR CTC 3B, the model that reads every language, has no upstream GGUF (the file format of llama.cpp and
 CrispASR). `fetch` downloads the maintainer's conversion from
 [crxssrazr93/omniASR-CTC-3B-v2-GGUF](https://huggingface.co/crxssrazr93/omniASR-CTC-3B-v2-GGUF) and checks it against the pinned size
 and SHA256. No account is needed.
 
-**Speaker turns** need the gated pyannote models: accept their terms on Hugging Face, then put your token in
+Speaker turns need the gated pyannote models. Accept their terms on Hugging Face, then put your token in
 `services/speakers/speakers.env` (copy `speakers.env.example`, mode 600).
 
 ## How it works
@@ -116,17 +116,17 @@ stateDiagram-v2
     Ready --> Stopped: another exclusive group is asked for (requests in flight finish first)
 ```
 
-* **llama-swap** reads `generated/llama-swap/llama-swap.yaml`. Each entry is a command; llama-swap starts it on the first request to
+* llama-swap reads `generated/llama-swap/llama-swap.yaml`. Each entry is a command; llama-swap starts it on the first request to
   `/upstream/<model>/...`, stops it after its idle time (ttl), and swaps a group out before another exclusive group comes in.
-* **The router** (`auto`) cuts a recording at pauses into chunks. omniASR reads every chunk; English and Arabic text is read again by
+* The router (`auto`) cuts a recording at pauses into chunks. omniASR reads every chunk; English and Arabic text is read again by
   Cohere Transcribe 2. Then it repairs the script, asks pyannote for speaker turns and Gemma for a translation, one stage at a time.
-* **The models:** omniASR CTC 3B (Meta) is a CTC model: it scores each 20 ms frame against letters, so it reads any language without
-  a hint. The files are quantized: Q4 and Q8 store weights in about 4 or 8 bits, which cuts memory at a small cost in accuracy.
-* **Engines** are llama.cpp (built from source with `patches/llama.cpp`), CrispASR (a ggml runtime for speech models) and Python services
+* omniASR CTC 3B (Meta) is a CTC model that scores each 20 ms frame against letters, so it reads any language without
+  a hint. The files are quantized, and Q4 and Q8 store weights in about 4 or 8 bits, which cuts memory at a small cost in accuracy.
+* The engines are llama.cpp (built from source with `patches/llama.cpp`), CrispASR (a ggml runtime for speech models) and Python services
   under `services/`, each with its own `.venv`.
-* **The manifest** names every engine, model and service. `templates/` hold the llama-swap config with placeholders (`{root}`,
+* The manifest names every engine, model and service. `templates/` hold the llama-swap config with placeholders (`{root}`,
   `{engine:NAME}`, `{model:NAME}`). `bin/stack install` renders them into `generated/` with the systemd units. Never edit `generated/`.
-* **Busy hooks and leases:** A busy hook is a small module of your overlay that says "a job runs on the card, do not restart or unload
+* A busy hook is a small module of your overlay that says "a job runs on the card, do not restart or unload
   now". A lease reserves the card for one job (a voice conversation, or a whole card job of your overlay) until it ends or times out.
 
 | Folder | Role |
@@ -216,14 +216,14 @@ and every model's fallback: [docs/BACKENDS.md](docs/BACKENDS.md).
 
 ## Choosing a configuration by GPU memory
 
-**The rule:** Less memory means smaller models, and the stack accepts that. It never adds heavy workarounds. The out of memory
+Less memory means smaller models, and the stack accepts that. It never adds heavy workarounds. The out of memory
 ladder (below) stays on every tier.
 
-**What is published today:** The repository ships one layout: the 12 GB one. It runs as is on 12 GB and more, and on 8 GB with
+The repository ships one layout, the 12 GB one. It runs as is on 12 GB and more, and on 8 GB with
 `min_vram_mb` lowered. Profile files for 6 and 4 GB are planned. Until then, add the smaller models they need (Gemma 4 E2B, and
 omniASR CTC 1B Q8 for 4 GB) through your overlay; their guard budgets are already in `profiles/budgets.toml`.
 
-**Cohere Transcribe 2 helps the small tiers:** At Q4 it peaks at 1,860 MiB, less than the Cohere Transcribe 1 Q6_K (2,350 MiB) that
+Cohere Transcribe 2 helps the small tiers. At Q4 it peaks at 1,860 MiB, less than the Cohere Transcribe 1 Q6_K (2,350 MiB) that
 the first small layouts used, and it reads English better (CER 1.7 against 2.4 for Cohere 1 Q8). So every GPU tier keeps it, and
 6 GB keeps the full speech pair of the larger cards.
 
@@ -238,14 +238,14 @@ flowchart LR
     style F fill:#E5482B,color:#fff,stroke:#E5482B
 ```
 
-**Where the numbers come from:**
+### Where the numbers come from
 
-* **[M12]** measured on the RTX 3060 12 GB, with the whole card.
-* **[Mcap]** measured on the same RTX 3060, with a holder program that left only the tier's free memory (7,815, 5,767 or 3,719 MiB),
+* [M12] was measured on the RTX 3060 12 GB, with the whole card.
+* [Mcap] was measured on the same RTX 3060, with a holder program that left only the tier's free memory (7,815, 5,767 or 3,719 MiB),
   2026-11-28, one run each. Those runs used the Cohere Transcribe 1 quants of that day, not Cohere 2. Fit is real; speed is the
   3060's, so a real smaller card is slower.
-* **[C]** computed from the model sizes in `profiles/budgets.toml`, not measured. The usable limit of a card is its size minus the
-  driver's share and a margin: about 2.9, 5.0 and 7.0 GB for 4, 6 and 8 GB.
+* [C] was computed from the model sizes in `profiles/budgets.toml`, not measured. The usable limit of a card is its size minus the
+  driver's share and a margin, which is about 2.9, 5.0 and 7.0 GB for 4, 6 and 8 GB.
 
 | | No GPU | 4 GB (Small) | 6 GB (Compact) | 8 GB (Balanced) | 12 GB (Full) | 16 GB or more |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -260,9 +260,9 @@ flowchart LR
 | **Quality** | as Small | Tamil CER 9.5 instead of 7.8; English as Full; Gemma E2B | speech as Full; Gemma E2B scored 43 of 60 against 46 for E4B | as Full | the reference | as Full |
 | **On the processor** | everything | the router, VAD, Piper | the router, VAD, bge-m3, Piper | the router, VAD, Piper when Kokoro does not fit | the router, VAD, Piper | the router, VAD |
 
-* **Sources of the quality figures [M12]:** Character error rates on 50 public clips per language; Gemma's score on 30 owner style
+* The quality figures [M12] are character error rates on 50 public clips per language and Gemma's score on 30 owner style
   questions. If a tier's pair does not fit at run time, the ladder takes omniASR 1B Q8 (when named) or the processor.
-* **Speed on 4 and 6 GB:** The [Mcap] times used omniASR 1B Q8 with Cohere 1 Q6_K. The layouts above, with Cohere 2, are not measured
+* The [Mcap] speed times on 4 and 6 GB used omniASR 1B Q8 with Cohere 1 Q6_K. The layouts above, with Cohere 2, are not measured
   yet.
 
 ## Behaviour on failure and limits
@@ -282,25 +282,25 @@ flowchart TD
     NR --> L
 ```
 
-* **Not enough memory:** The guard refuses and the router climbs the ladder above, one rung per chunk or stage. Rungs 2 and 3 need a
+* When there is not enough memory, the guard refuses and the router climbs the ladder above, one rung per chunk or stage. Rungs 2 and 3 need a
   model named in the router's environment (`ASR_SMALLER_MODEL`, `ASR_CPU_MODEL` and others); the public template names none for speech.
   The router never unloads or kills anything. The full ladder: [docs/OOM-LADDER.md](docs/OOM-LADDER.md).
-* **A model crashes:** A direct call gets llama-swap's 500. Through the router a chunk is tried again after 2 s, then answers 502
+* When a model crashes, a direct call gets llama-swap's 500. Through the router a chunk is tried again after 2 s, then answers 502
   `asr_failed`, never an empty text. llama-swap stays up and starts the model again on the next request.
-* **A short memo is slow:** The staged layout (one group on the card at a time) loads each stage again for every job, so a short memo
+* A short memo is slow. The staged layout (one group on the card at a time) loads each stage again for every job, so a short memo
   with speakers and translation takes 30 to 37 s instead of 3.5 s. Long recordings pay it once. Change the groups in
   `templates/llama-swap/llama-swap.yaml`.
-* **Licences:** The MMS aligner (`mms-fa`) is CC BY-NC 4.0, non-commercial only, and never fetched unless named. Parakeet is CC BY 4.0
+* The MMS aligner (`mms-fa`) is CC BY-NC 4.0, non-commercial only, and never fetched unless named. Parakeet is CC BY 4.0
   and needs a credit (`CREDITS.md`).
-* **Not done:** Windows or macOS, more than one GPU, profile files for cards under 8 GB (see the section above), authentication on port
-  8090 (use docs/MTLS.md or a firewall).
+* Windows or macOS, more than one GPU, profile files for cards under 8 GB (see the section above) and authentication on port
+  8090 are not done. For authentication, use docs/MTLS.md or a firewall.
 
 ## Performance
 
 Measured by the maintainers on one machine with an NVIDIA RTX 3060 12 GB (Linux), 2026-11 and 2026-12. The raw results are in the
 maintainers' deployment notes, which are not public yet. The memory figures are also in `profiles/budgets.toml`.
 
-**Terms:** CER and WER are the character and word error rates in percent. The real time factor is compute time over audio length (0.028
+CER and WER are the character and word error rates in percent. The real time factor is compute time over audio length (0.028
 means 1 hour of audio in about 100 s). FLEURS is Google's public speech test set.
 
 | What | Result |
@@ -378,9 +378,9 @@ python3 -m pytest -q tests services/dashboard/tests services/tts/tests services/
 bash tools/ci.sh
 ```
 
-* **Needs:** Python 3.11 or newer with pytest, PyYAML and numpy. No GPU.
-* **Stand-ins:** `nvidia-smi`, `systemctl` and llama-swap are fakes; the other backends' memory readers run on recorded sample outputs.
-* **`tools/ci.sh`** runs every suite and the scrub check (`tools/scrub_check.sh --neutral`: no secrets, home paths, private hosts or
+* The tests need Python 3.11 or newer with pytest, PyYAML and numpy. No GPU.
+* `nvidia-smi`, `systemctl` and llama-swap are fakes in the tests; the other backends' memory readers run on recorded sample outputs.
+* `tools/ci.sh` runs every suite and the scrub check (`tools/scrub_check.sh --neutral`: no secrets, home paths, private hosts or
   personal names in tracked files). The router suite runs only when `services/router/.venv` exists, which `bin/stack install`
   makes (with `UV_PYTHON=3.12`; add `pytest` and `httpx` to that venv to run it).
 
