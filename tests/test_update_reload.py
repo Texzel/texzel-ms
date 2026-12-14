@@ -112,10 +112,11 @@ def test_a_failed_unload_is_said_and_does_not_fail_the_update(stack, swap, monke
     assert ok and "FAILED to unload" in text
 
 
-def test_update_unloads_the_router_after_a_commit_that_changed_it(stack, repo, swap, monkeypatch, tmp_path, capsys):
+def test_update_unloads_the_router_after_a_commit_that_changed_it(stack, repo, swap, monkeypatch, tmp_path, capsys, sign_all):
     clone, revs = repo
     git(clone, "reset", "-q", "--hard", revs[0])
     monkeypatch.setattr(stack, "HERE", clone)
+    sign_all(stack, clone, revs)
     monkeypatch.setattr(stack, "rendered", lambda m: {})
     m = {**MANIFEST, "_root": tmp_path / "root"}
     (tmp_path / "root").mkdir()

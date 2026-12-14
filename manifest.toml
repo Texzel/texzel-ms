@@ -20,6 +20,19 @@ profile = "12gb"
 version = 3 # `stack update` shows the move; bump it to ship a change that touches no unit
 min_vram_mb = 11000
 
+[updates]
+# `stack update` moves only to a release in the signed release list (TUF, written by texzel-updates). It reads the list with
+# scripts/release_check.py in this venv, which `stack install` makes. Set `mirrors` and `channel` in stack.local.toml or an overlay.
+venv = "services/updates/.venv"
+requirements = ["tuf>=7.0.1"]
+# The trusted root of the list. PLACEHOLDER until the key ceremony: see scripts/update_root.NOTE.txt. Relative to the checkout.
+root = "scripts/update_root.json"
+# Where the signed list is served, in the order to try: web addresses, or folders. None means `stack update` has nothing to check against,
+# so it refuses (use --offline, or --unverified at your own risk). Every mirror is checked the same way, so the order is only speed.
+mirrors = []
+# stable, or beta (which also takes stable).
+channel = "stable"
+
 [doctor]
 # A running container to test reachability from Docker (the firewall treats containers separately). Empty: no Docker check.
 docker_probe = ""

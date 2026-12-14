@@ -161,9 +161,10 @@ def repos(tmp_path):
 
 
 @pytest.fixture
-def upd(stack, tmp_path, repos, monkeypatch):
+def upd(stack, tmp_path, repos, monkeypatch, sign_all):
     clone, v1, v2 = repos
     monkeypatch.setattr(stack, "HERE", clone)
+    sign_all(stack, clone, [v1, v2])  # the move and the rollback are tested here; the signed list is tested in test_update_signed.py
     monkeypatch.setattr(stack.overlay, "wait_idle", lambda base, wait, **k: "")
     calls = []
 

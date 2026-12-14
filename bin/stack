@@ -18,7 +18,11 @@
   stack status                   one line per service
   stack check                    one line (OK or FAIL) for units, router, idle, GPU, linger and containers; appended to logs/status-check.log
   stack update [--dry-run] [--to REV] [--wait SECONDS] [--force]
-                                 save this version, move to the new one, install, up, check; go back by itself on FAIL
+                                 check the new version against the signed release list, save this version, move to the new one,
+                                 install, up, check; go back by itself on FAIL
+  stack update --unverified      skip the signed list check (warns, and is logged as UNVERIFIED)
+  stack update --offline DIR [--accept-stale]
+                                 no network: DIR holds texzel-ms.bundle (git bundle) and texzel-updates.tar (texzel-release bundle)
   stack update --rollback        go back to the saved version
   stack doctor [--deep]          check everything; --deep also hashes every model file
   stack reclaim --list           what can be deleted, with size and reason
@@ -42,6 +46,7 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
+SCRIPT_DIR = HERE / "scripts"  # the code that runs now; the update tests point HERE at a throwaway clone
 MANIFEST = HERE / "manifest.toml"
 UNIT_DIR = Path(os.environ.get("STACK_UNIT_DIR") or Path.home() / ".config/systemd/user")
 GREEN, RED, YELLOW, DIM, END = ("\033[32m", "\033[31m", "\033[33m", "\033[2m", "\033[0m") if sys.stdout.isatty() else ("",) * 5
@@ -309,6 +314,12 @@ def cmd_install(m: dict, dry: bool) -> int:
             if not dry:
                 sh(["uv", "venv", str(p(m, s["venv"]))], check=True)
                 sh(["uv", "pip", "install", "--python", str(p(m, s["venv"]) / "bin/python"), *torch_index(m, s), *s["requirements"]], check=True)
+    u = m.get("updates") or {}
+    if u.get("requirements") and u.get("venv") and not (p(m, u["venv"]) / "bin/python").exists():  # the python-tuf venv of `stack update`
+        print(f"{'would create' if dry else 'create'} venv {u['venv']} with {', '.join(u['requirements'])}")
+        if not dry:
+            sh(["uv", "venv", str(p(m, u["venv"]))], check=True)
+            sh(["uv", "pip", "install", "--python", str(p(m, u["venv"]) / "bin/python"), *u["requirements"]], check=True)
     install_root_files(m, dry)
     for d in ("logs", "models"):
         if not dry:
@@ -810,8 +821,57 @@ def rollback(m: dict, rev: str) -> int:
     return 0
 
 
+class ReleaseError(Exception):
+    """The signed release list could not be read or does not allow the move. The text is plain words for the owner."""
+
+
+def signed_releases(m: dict, bundle: Path | None = None, accept_stale: bool = False) -> dict:
+    """The releases of this stack in the signed list (scripts/release_check.py, run in the python of `[updates] venv`, or STACK_UPDATES_PYTHON):
+    {"releases": [newest first, each with version, channel, commit, tree, ...], "stale": bool, "root_version": int, ...}. Raises ReleaseError.
+    Nothing here touches a service."""
+    u = m.get("updates") or {}
+    root = Path(os.path.expanduser(u.get("root", "scripts/update_root.json")))
+    root = root if root.is_absolute() else SCRIPT_DIR.parent / root
+    venv_py = p(m, u["venv"]) / "bin/python" if u.get("venv") else None
+    py = os.environ.get("STACK_UPDATES_PYTHON") or (str(venv_py) if venv_py and venv_py.exists() else sys.executable)
+    cmd = [py, str(SCRIPT_DIR / "release_check.py"),"--root", str(root), "--cache", str(update_state(m) / "tuf"), "--channel", u.get("channel", "stable")]
+    cmd += ["--bundle", str(bundle)] if bundle else [a for mirror in u.get("mirrors", []) for a in ("--mirror", mirror)]
+    cmd += ["--accept-stale"] if accept_stale else []
+    r = sh(cmd)
+    try:
+        out = json.loads(r.stdout)
+    except ValueError:
+        raise ReleaseError(f"the release check did not run ({(r.stderr or r.stdout).strip()[-200:] or 'no output'})") from None
+    if r.returncode or "error" in out:
+        raise ReleaseError(out.get("error", "the release check failed"))
+    return out
+
+
+def import_git_bundle(path: Path) -> str:
+    """Take the commits of a git bundle into this clone under refs/bundle/. Returns "" or why not."""
+    r = git("bundle", "verify", str(path))
+    if r.returncode:
+        return f"git does not accept the bundle {path}. {(r.stderr or r.stdout).strip()[-200:]}"
+    r = git("fetch", "--quiet", str(path), "+refs/heads/*:refs/bundle/heads/*", "+refs/tags/*:refs/bundle/tags/*")
+    return f"git could not read the bundle {path}. {r.stderr.strip()[-200:]}" if r.returncode else ""
+
+
+def check_signed(signed: dict, new: str, to: str) -> tuple[dict | None, str]:
+    """(the listed release for commit `new`, "") or (None, why the move is refused). The commit and its tree hash must both be the listed ones."""
+    hit = next((r for r in signed["releases"] if r["commit"] == new), None)
+    if hit is None:
+        newest = signed["releases"][0]["version"] if signed["releases"] else "none"
+        return None, (f"commit {new[:9]}{f' ({to})' if to else ''} is not in the signed release list for the {signed['channel']} channel (newest listed: {newest}). "
+                      "Pick a listed release, or go on at your own risk with --unverified.")
+    tree = git("rev-parse", f"{new}^{{tree}}").stdout.strip()
+    if tree != hit["tree"]:
+        return None, f"commit {new[:9]} is listed as {hit['version']}, but its files are not the listed ones (tree {tree[:9]}, listed {hit['tree'][:9]}). Refused."
+    return hit, ""
+
+
 def cmd_update(m: dict, rest: list[str]) -> int:
-    """Move this folder to a newer version, check it, and go back by itself if the check fails."""
+    """Move this folder to a newer version, check it, and go back by itself if the check fails.
+    The version must be a release in the signed list (`[updates]` in the manifest), unless --unverified. --offline DIR takes it from a git bundle."""
     state = update_state(m)
     if "--rollback" in rest:
         f = state / "previous.json"
@@ -821,8 +881,12 @@ def cmd_update(m: dict, rest: list[str]) -> int:
         if render_guard(m, rest):
             return 1
         return rollback(m, json.loads(f.read_text())["rev"])
-    dry, fail_check = "--dry-run" in rest, "--fail-check" in rest
+    dry, fail_check, unverified, stale_ok = "--dry-run" in rest, "--fail-check" in rest, "--unverified" in rest, "--accept-stale" in rest
     to = rest[rest.index("--to") + 1] if "--to" in rest else ""
+    offline = Path(os.path.expanduser(rest[rest.index("--offline") + 1])) if "--offline" in rest else None
+    if offline and unverified:
+        print(f"{RED}Stop:{END} --offline reads the signed release list from the folder, so it cannot be used with --unverified.")
+        return 1
     prev = git("rev-parse", "HEAD").stdout.strip()
     if not prev:
         print(f"{RED}Stop:{END} {HERE} is not a git folder.")
@@ -830,18 +894,63 @@ def cmd_update(m: dict, rest: list[str]) -> int:
     if git("status", "--porcelain").stdout.strip():
         print(f"{RED}Stop:{END} the folder has changes that are not saved in git. Save or remove them first.")
         return 1
-    fetch = git("fetch", "origin")
-    if fetch.returncode:
-        print(f"{RED}Stop:{END} cannot get the new version. {fetch.stderr.strip()[-200:]}")
-        return 1
-    target = to or "FETCH_HEAD"
+    tuf_tar = None
+    if offline:
+        tuf_tar = offline / "texzel-updates.tar"
+        if not (offline / "texzel-ms.bundle").is_file() or not tuf_tar.is_file():
+            print(f"{RED}Stop:{END} {offline} must hold texzel-ms.bundle (git bundle create) and texzel-updates.tar (texzel-release bundle).")
+            return 1
+        why = import_git_bundle(offline / "texzel-ms.bundle")
+        if why:
+            print(f"{RED}Stop:{END} {why}")
+            return 1
+    else:
+        fetch = git("fetch", "origin")
+        if fetch.returncode:
+            print(f"{RED}Stop:{END} cannot get the new version. {fetch.stderr.strip()[-200:]}")
+            return 1
+    signed, hit = None, None
+    if unverified:
+        print(f"{RED}WARNING: --unverified.{END} Nothing checks this version against the signed release list. Whoever can write to origin "
+              "can run code on this machine. The update is marked UNVERIFIED in logs/update/update.log.")
+    else:
+        try:
+            signed = signed_releases(m, tuf_tar, stale_ok)
+        except ReleaseError as exc:
+            print(f"{RED}Stop:{END} the signed release list does not allow an update. {exc}\n"
+                  "Nothing changed. To go on without the check, at your own risk: stack update --unverified")
+            return 1
+        if signed["stale"]:
+            print(f"{YELLOW}Freshness not checked:{END} the signed list has expired. Its signatures, versions and file hashes are checked, but a newer list may exist.")
+    if to:
+        target = to
+    elif signed is not None:
+        if not signed["releases"]:
+            print(f"{RED}Stop:{END} the signed release list names no release for the {signed['channel']} channel.")
+            return 1
+        target = signed["releases"][0]["commit"]
+    else:
+        target = "FETCH_HEAD"
     new = git("rev-parse", f"{target}^{{commit}}").stdout.strip()
     if not new:
-        print(f"{RED}Stop:{END} there is no version called {target}.")
+        if to or signed is None:
+            print(f"{RED}Stop:{END} there is no version called {target}.")
+        else:
+            print(f"{RED}Stop:{END} this clone does not have the newest signed release {signed['releases'][0]['version']} ({target[:9]}). "
+                  "Run git fetch origin, or check that origin is the right repository, then try again.")
         return 1
+    if signed is not None:
+        hit, why = check_signed(signed, new, to)
+        if why:
+            print(f"{RED}Stop:{END} {why}\nNothing changed.")
+            return 1
+        if git("merge-base", "--is-ancestor", new, prev).returncode == 0:
+            print(f"Nothing to update: this folder already contains {hit['version']} ({new[:9]}).")
+            return 0
+    how = "UNVERIFIED" if unverified else f"verified {hit['version']}{' (freshness not checked)' if signed['stale'] else ''}"
     if dry:
         busy = overlay.wait_idle(swap_base(m), 0, m=m)
-        print(f"Dry run. Nothing changes.\nNow: {prev[:9]}. New: {new[:9]}.")
+        print(f"Dry run. Nothing changes.\nNow: {prev[:9]}. New: {new[:9]} ({how}).")
         print(git("log", "--oneline", f"{prev}..{new}").stdout.strip() or "No new commits.")
         print("Steps: save the old version, move to the new one, stack install, stack up, unload the llama-swap models whose code changed "
               f"({', '.join(changed_models(m, prev, new)) or 'none'}), stack check. "
@@ -861,7 +970,7 @@ def cmd_update(m: dict, rest: list[str]) -> int:
     log = update_state(m) / "update.log"
     from datetime import datetime
     with log.open("a") as f:
-        f.write(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {prev[:9]} -> {new[:9]} {'OK' if ok else 'FAIL'}\n")
+        f.write(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {prev[:9]} -> {new[:9]} {'OK' if ok else 'FAIL'} {how}\n")
     if ok:
         print(f"{GREEN}Updated to {new[:9]}.{END} The old version {prev[:9]} is saved. Go back with: stack update --rollback")
         return 0

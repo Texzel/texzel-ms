@@ -14,6 +14,12 @@ changes:
 * New: GPU backends (docs/BACKENDS.md). `backend` in `settings.toml` (`auto`, `cuda`, `rocm`, `vulkan`, `sycl`, `cpu`) picks the engine
   builds, the PyTorch wheels and the memory query. Only `scripts/gpu.py` runs a vendor tool. `bin/stack backend` shows the choice. Only
   CUDA is tested.
+* New: signed updates (README, "Updating"). `stack update` moves only to a release in a signed TUF list, checked with python-tuf
+  (`scripts/release_check.py`): signatures, version numbers, expiry, and the commit and tree hash. `--to` a commit that is not listed is
+  refused, `--unverified` overrides it with a warning and a log mark, `--offline DIR` takes a git bundle and the list from a USB folder
+  (`--accept-stale` for an expired list). `[updates]` in `manifest.toml` sets the mirrors, the channel and the root. The shipped root
+  `scripts/update_root.json` is the Texzel update root, version 1. `tools/release_target.sh` writes the release file.
+* Changed: without `--to`, `stack update` moves to the newest signed release, not to the head of origin.
 * New: dashboard plugins (`dash_plugins.py`, `/plugins.js`, `/plugins.css`).
 * New: `[reclaim] extra_suffixes`.
 * Changed: the busy check before a restart or unload, and the whole card lease kinds, come from the overlay. Without one, nothing is

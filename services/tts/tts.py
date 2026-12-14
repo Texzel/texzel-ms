@@ -131,7 +131,7 @@ def sha256_of(path):
 
 
 def fetch_file(url, dest, opener=urllib.request.urlopen):
-    with opener(urllib.request.Request(url, headers={"User-Agent": "model-stack-tts"}), timeout=60) as r, open(dest, "wb") as out:
+    with opener(urllib.request.Request(url, headers={"User-Agent": "texzel-ms-tts"}), timeout=60) as r, open(dest, "wb") as out:
         shutil.copyfileobj(r, out, 1 << 20)
 
 

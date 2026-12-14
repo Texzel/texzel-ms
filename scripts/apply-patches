@@ -1,5 +1,5 @@
 #!/bin/sh
-# Applies the patches of one engine to its source checkout, idempotently (WP-A2c). Same scheme as texzel-firmware's tools/apply_patches.
+# Applies the patches of one engine to its source checkout, idempotently. Same scheme as texzel-fw's tools/apply_patches.
 #
 #   scripts/apply-patches <patch dir> <checkout>      for example: scripts/apply-patches patches/crispasr ~/stack/engines/crispasr-src/v0.8.54
 #
