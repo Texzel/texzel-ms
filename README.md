@@ -442,10 +442,10 @@ protocol.
 | [texzel-sr](https://github.com/Texzel/texzel-sr) | Speech router: chunking, language routing, script repair, speakers, translation. Runs inside this stack |
 | [texzel-trl](https://github.com/Texzel/texzel-trl) | Tamil transliteration correction, used by the router |
 | [texzel-ms](https://github.com/Texzel/texzel-ms) (this one) | GPU model stack: llama-swap and the models |
-| [texzel-ext](https://github.com/Texzel/texzel-ext) | Extension kit (coming soon) |
-| [texzel-proto](https://github.com/Texzel/texzel-proto) | Device protocol (coming soon) |
-| [texzel-ve](https://github.com/Texzel/texzel-ve) | Voice prints (coming soon) |
-| [texzel-rt](https://github.com/Texzel/texzel-rt) | Extension sandbox (coming soon) |
+| [texzel-ext](https://github.com/Texzel/texzel-ext) | Extension SDK |
+| [texzel-extensions](https://github.com/Texzel/texzel-extensions) | The official extensions |
+| [texzel-proto](https://github.com/Texzel/texzel-proto) | Device protocol |
+| [texzel-fw](https://github.com/Texzel/texzel-fw) | Firmware for wearable recorders |
 
 You can use texzel-ms without the rest of Texzel: any client that speaks OpenAI's transcription or chat API, or llama-swap's
 `/upstream/<model>/` routes, can use it.
