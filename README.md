@@ -22,11 +22,11 @@ CPU only backends are built in but untested.
 ## Highlights
 
 * Every model is behind llama-swap on one port (8090) and one queue, with one stage at a time on the card.
-* The peak is 5.4 GB for a 30 minute recording with speakers and translation (RTX 3060, see Performance).
+* The peak is 5.4 GB for a 30 minute recording with speakers and translation (RTX 3060, see [Performance](docs/PERFORMANCE.md#performance)).
 * A memory guard runs before every GPU start. It waits, then refuses (exit 75) instead of oversubscribing the card.
 * Downloads are pinned to a size and SHA256 for every file, and `bin/stack doctor` reports drift.
 * `bin/stack update` moves only to a release in a signed list (checked with python-tuf: signatures, version numbers, expiry, and the
-  commit and tree hash), runs the check afterwards, and goes back by itself on failure. See "Updating".
+  commit and tree hash), runs the check afterwards, and goes back by itself on failure. See [Updating](docs/UPDATING.md).
 * An offline machine updates from a USB folder holding a git bundle and the signed list.
 * A dashboard on port 8096 keeps 24 hours of history, and a GPU lease keeps the card for a voice conversation
   ([docs/VOICE-LEASE.md](docs/VOICE-LEASE.md)).
@@ -167,104 +167,6 @@ Everything is on port 8090. llama-swap's OpenAI routes (`/v1/chat/completions`, 
 
 llama-swap's own `/running` and `/health` show what is loaded. `bin/stack export texzel` prints these endpoints for Texzel's `config.yaml`.
 
-## Commands
-
-| Command | What it does |
-| --- | --- |
-| `stack install [--dry-run]` | Render templates and units, link the units, make the venvs, make the overlay's root links |
-| `stack fetch [names]` | Download or build missing engines and models (optional ones only when named), checking size and SHA256 |
-| `stack up` / `down [SERVICE ...]` | Enable and start, or stop and disable, services |
-| `stack restart [SERVICE ...] [--wait S] [--force]` | Restart; llama-swap is held back while a busy hook answers |
-| `stack unload [MODEL] [--wait S] [--force]` | Unload one model or all through llama-swap; same busy check |
-| `stack backend` | The GPU backend in use and the card it reads |
-| `stack asr-mode [on-demand\|always-on]` | Show or set the ASR preload mode (takes effect in seconds) |
-| `stack asr-refresh-at` / `asr-refresh-until [HH:MM]` | The nightly refresh window of always-on mode |
-| `stack status` | One line per service |
-| `stack check` | One line, OK or FAIL, for units, router, idle, GPU, linger and containers; appended to `logs/status-check.log` |
-| `stack update [--dry-run] [--to REV]` / `--rollback` | Move to a signed release and check it, going back by itself on FAIL (see "Updating") |
-| `stack update --unverified` / `--offline DIR [--accept-stale]` | Skip the signed list check, loudly; or update from a USB folder with no network |
-| `stack doctor [--deep]` | Check everything; `--deep` hashes every model file |
-| `stack reclaim --list` / `--apply ID ...` | Find and delete model files nothing uses |
-| `stack refs PATH ...` | Files that still mention a path |
-| `stack export texzel` | The endpoint list for Texzel's `config.yaml` |
-
-## Configuration
-
-| Where | What |
-| --- | --- |
-| `settings.toml` (copy `settings.example.toml`; not in git) | `backend` (`auto`, `cuda`, `rocm`, `vulkan`, `sycl`, `cpu`), `asr_mode` (`on-demand` or `always-on`), `asr_refresh_at` (03:30), `asr_refresh_until` (05:00), `languages` (the languages you speak, for the script repair; example `ta,si,en`) |
-| `manifest.toml` | Engines, models, services, ports, `[stack] root` (`~/stack`), `host` (`127.0.0.1`), `profile`, `min_vram_mb` (11000) |
-| `[updates]` in `manifest.toml` | `mirrors` (none by default: where the signed release list is served, in the order to try; web addresses or folders), `channel` (`stable`, or `beta` which also takes stable), `root` (`scripts/update_root.json`, the trusted root), `venv` and `requirements` (the python-tuf venv that `stack install` makes) |
-| `stack.local.toml` (not in git) | `overlay = "<folder>"` and any manifest value for this machine only, for example another model source or the `[updates]` mirrors |
-| `<overlay>/overlay.toml` | Manifest additions, hooks, lease kinds, root links ([docs/OVERLAY.md](docs/OVERLAY.md)) |
-| `services/speakers/speakers.env` | `HF_TOKEN` for the gated pyannote models (mode 600) |
-| `services/dashboard/dashboard.env` | The dashboard's settings (services/dashboard/README.md) |
-| `profiles/budgets.toml` | Measured memory budgets per model; the template, the guard, the router ladder and the lease agree with it (`tests/test_budgets.py`) |
-
-Environment: `STACK_ROOT`, `STACK_OVERLAY`, `STACK_LOCAL`, `STACK_SETTINGS` override the paths above. `STACK_UPDATES_PYTHON` names the
-Python that reads the signed release list (the default is the python of the `[updates]` venv). `GPU_GUARD_WAIT_S` (default 20)
-is how long the guard waits for memory before it refuses. `CUDA_ARCH` (default `86-real`) is the card generation the CUDA builds target.
-
-## Updating
-
-`bin/stack update` moves the checkout to a new version only when that version is in a signed release list. Without that check, whoever can
-write to the git remote could run code on the machine.
-
-The list follows TUF (The Update Framework), a format for signed update metadata. Four roles, each with its own key, sign it. Every file
-has a version number and an expiry date. The `texzel-release` tool of texzel-updates writes it, and `scripts/release_check.py` reads it with
-python-tuf, the reference client.
-
-```mermaid
-flowchart TD
-    A["stack update"] --> B["read the signed list from the first mirror that answers"]
-    B -->|"bad signature, older version, expired, changed file"| X["refuse: nothing changes"]
-    B --> C["take the newest release of the channel, or the --to commit"]
-    C -->|"commit not listed, or its tree hash differs"| X
-    C --> D["save the old version, move, install, up, reload, check"]
-    D -->|"check fails"| E["go back to the old version"]
-```
-
-### What is checked
-
-1. The list is read against the root in `scripts/update_root.json`. It never comes from a mirror. The signatures, the version numbers (a list
-   that goes back to an older version is refused), the expiry dates and the hash of every file are checked.
-2. Without `--to`, the newest release of the channel is the target. Commits on origin that nobody released are not offered.
-3. The target commit must be listed, and its git tree hash must equal the listed one. `--to` a commit that is not listed is refused.
-4. Then the move works as it did before. The old version is saved, the check runs, and a failure goes back by itself. `--rollback` needs no list.
-
-A release is a target `ms/<channel>/texzel-ms-<version>.json` that holds `{"commit": "...", "tree": "..."}`. The publisher makes the file with
-`tools/release_target.sh REV VERSION [OUTDIR]`, then lists it with `texzel-release stage` and `add` (see texzel-updates).
-
-### Commands
-
-| Command | What it does |
-| --- | --- |
-| `stack update` | Move to the newest signed release of the channel |
-| `stack update --to REV` | Move to that commit, if it is a signed release |
-| `stack update --dry-run` | Say what would happen and whether the version is verified |
-| `stack update --unverified` | Skip the signed list check. It prints a warning and marks the update UNVERIFIED in `logs/update/update.log` |
-| `stack update --offline DIR` | Read the git bundle `DIR/texzel-ms.bundle` and the signed list `DIR/texzel-updates.tar` instead of the network |
-| `stack update --offline DIR --accept-stale` | The same, when the list has expired. Signatures, versions and hashes are still checked. The output says "Freshness not checked" |
-| `stack update --rollback` | Go back to the saved version |
-
-### An update with no network
-
-On a machine with network, make the folder. Put it on a USB stick.
-
-```
-git bundle create /media/usb/texzel-ms.bundle --all
-texzel-release bundle --repo repo /media/usb/texzel-updates.tar
-```
-
-On the offline machine:
-
-```
-bin/stack update --offline /media/usb
-```
-
-The list expires 7 days after it was last signed, and `texzel-release bundle` refuses to pack an expired one. A stick that sat in a drawer for a
-month needs `--accept-stale`, which you give on purpose.
-
 ## GPU backends
 
 | Backend | Status |
@@ -288,8 +190,8 @@ and every model's fallback: [docs/BACKENDS.md](docs/BACKENDS.md).
 
 ## Choosing a configuration by GPU memory
 
-On a smaller card the stack uses smaller models and adds no heavy workarounds. The out of memory
-ladder (below) stays on every tier.
+On a smaller card the stack uses smaller models and adds no heavy workarounds. On every size
+the router steps down to a smaller model or the CPU when the card is full ([docs/OOM-LADDER.md](docs/OOM-LADDER.md)).
 
 The repository ships one layout, the 12 GB one. It runs as is on 12 GB and more, and on 8 GB with
 `min_vram_mb` lowered. Profile files for 6 and 4 GB are planned. Until then, add the smaller models they need (Gemma 4 E2B, and
@@ -310,87 +212,21 @@ flowchart LR
     style F fill:#E5482B,color:#fff,stroke:#E5482B
 ```
 
-### Where the numbers come from
+## Documentation
 
-* [M12] was measured on the RTX 3060 12 GB, with the whole card.
-* [Mcap] was measured on the same RTX 3060, with a holder program that left only the tier's free memory (7,815, 5,767 or 3,719 MiB),
-  2026-11-28, one run each. Those runs used the Cohere Transcribe 1 quants of that day, not Cohere 2. Fit is real; speed is the
-  3060's, so a real smaller card is slower.
-* [C] was computed from the model sizes in `profiles/budgets.toml`, not measured. The usable limit of a card is its size minus the
-  driver's share and a margin, which is about 2.9, 5.0 and 7.0 GB for 4, 6 and 8 GB.
-
-| | No GPU | 4 GB (Small) | 6 GB (Compact) | 8 GB (Balanced) | 12 GB (Full) | 16 GB or more |
-| --- | --- | --- | --- | --- | --- | --- |
-| **Settings** | `backend = "cpu"`; overlay: omniASR 1B Q8, Gemma 4 E2B | overlay: omniASR 1B Q8, Gemma 4 E2B; the `asr` group swaps (one model on the card) | overlay: Gemma 4 E2B in the text group, bge-m3 on the CPU | published layout; `[stack] min_vram_mb = 7500` in `stack.local.toml` | published layout | published layout; optionally an overlay fragment that makes the groups non exclusive |
-| **Speech models** | omniASR 1B Q8 and Cohere on the CPU | omniASR 1B Q8 (2,250 MiB peak), then Cohere 2 Q4 (1,860) for English chunks [C] | omniASR 3B Q4 with Cohere 2 Q4: 4,586 MiB peak [C] | the same pair [C] | the same pair [M12] | the same pair |
-| **Text models** | Gemma 4 E2B on the CPU | Gemma 4 E2B (1,600 MiB peak) | Gemma 4 E2B | Gemma 4 E4B, bge-m3, bge-reranker | the same | the same |
-| **Layout** | none | staged, one model at a time | staged | staged | staged: 5.4 GB peak for 30 minutes [M12] | staged, or all loaded: 10,913 MiB peak [M12] |
-| **ASR mode** | on-demand | on-demand | on-demand | on-demand or always-on | always-on | always-on |
-| **Works** | memos and long jobs, slowly; speakers on the CPU | memos, long jobs, speakers, translation; English read again by Cohere | everything; voice with Piper, one language at a time (Cohere 2 plus E2B: 3,460 MiB [C]) | everything; English voice set 6,798 MiB [C], Kokoro when there is room | everything [M12] | everything, with no reload between stages |
-| **Does not** | voice (70 s a turn [Mcap]) | voice (11 to 13 s a turn [Mcap]) | Kokoro on the card | voice for any language at once with Gemma 4 E4B (8,636 MiB [C]) | | |
-| **Speed** | memo 33 s warm; 3 minutes of audio in 602 s [Mcap] | memo 12.6 s warm; 30 minutes in 359 s [Mcap] | memo 1.4 s warm; 30 minutes in 190 s [Mcap] | memo 1.8 s warm; 30 minutes in 199 s [Mcap] | memo 2.4 s warm; 30 minutes in 203.5 s [M12] | 30 minutes in 197 s, all loaded [M12] |
-| **Quality** | as Small | Tamil CER 9.5 instead of 7.8; English as Full; Gemma E2B | speech as Full; Gemma E2B scored 43 of 60 against 46 for E4B | as Full | the reference | as Full |
-| **On the CPU** | everything | the router, VAD, Piper | the router, VAD, bge-m3, Piper | the router, VAD, Piper when Kokoro does not fit | the router, VAD, Piper | the router, VAD |
-
-* The quality figures [M12] are character error rates on 50 public clips per language and Gemma's score on 30 owner style
-  questions. If a tier's pair does not fit at run time, the ladder takes omniASR 1B Q8 (when named) or the CPU.
-* The [Mcap] speed times on 4 and 6 GB used omniASR 1B Q8 with Cohere 1 Q6_K. The layouts above, with Cohere 2, are not measured
-  yet.
-
-## Behaviour on failure and limits
-
-```mermaid
-flowchart TD
-    REQ["a model is asked for"] --> GU{"gpu-guard.sh:<br/>budget free?"}
-    GU -->|yes| RUN["start the model"]
-    GU -->|"no, after 20 s"| REF["guard refuses<br/>exit 75"]
-    RUN -->|"dies while loading"| DIE["llama-swap 500<br/>exited prematurely"]
-    REF --> NR["router reads no room"]
-    DIE --> NR
-    subgraph L["the ladder, per chunk or stage"]
-        direction LR
-        T1["1. retry once<br/>after 10 s"] --> T2["2. a smaller model<br/>if one is named"] --> T3["3. the processor<br/>if one is named"] --> T4["4. 503 no room<br/>the caller asks again"]
-    end
-    NR --> L
-```
-
-* When there is not enough memory, the guard refuses and the router climbs the ladder above, one rung per chunk or stage. Rungs 2 and 3 need a
-  model named in the router's environment (`ASR_SMALLER_MODEL`, `ASR_CPU_MODEL` and others); the public template names none for speech.
-  The router never unloads or kills anything. The full ladder: [docs/OOM-LADDER.md](docs/OOM-LADDER.md).
-* When a model crashes, a direct call gets llama-swap's 500. Through the router a chunk is tried again after 2 s, then answers 502
-  `asr_failed`, never an empty text. llama-swap stays up and starts the model again on the next request.
-* A short memo is slow. The staged layout (one group on the card at a time) loads each stage again for every job, so a short memo
-  with speakers and translation takes 30 to 37 s instead of 3.5 s. Long recordings pay it once. Change the groups in
-  `templates/llama-swap/llama-swap.yaml`.
-* `stack update` refuses, and changes nothing, when the signed list cannot be read, has expired, went back to an older version, is not
-  signed by the trusted root, names a changed file, or does not list the commit. No mirror set also refuses. The text says why and names
-  `--unverified`, the way out at your own risk.
-* The shipped root `scripts/update_root.json` is the Texzel update root (version 1, made on 11 December 2026). To use your own release
-  list instead, set `[updates] root` and `mirrors` in `stack.local.toml`.
-* The check reads the list and the small release file only. It does not touch a service, the card or the model files, which keep their
-  size and SHA256 pins in `manifest.toml`.
-* The MMS aligner (`mms-fa`) is CC BY-NC 4.0, non-commercial only, and never fetched unless named. Parakeet is CC BY 4.0
-  and needs a credit (`CREDITS.md`).
-* Windows or macOS, more than one GPU, profile files for cards under 8 GB (see the section above) and authentication on port
-  8090 are not done. For authentication, use docs/MTLS.md or a firewall.
-
-## Performance
-
-Measured by the maintainers on one machine with an NVIDIA RTX 3060 12 GB (Linux), 2026-11 and 2026-12. The raw results are in the
-maintainers' deployment notes, which are not public yet. The memory figures are also in `profiles/budgets.toml`.
-
-CER and WER are the character and word error rates in percent. The real time factor is compute time over audio length (0.028
-means 1 hour of audio in about 100 s). FLEURS is Google's public speech test set.
-
-| What | Result |
-| --- | --- |
-| 30 minute recording, speakers and translation, staged layout | 203.5 s, peak 5,401 MiB (everything loaded together: 197.0 s, peak 10,913 MiB) |
-| 30 minute recording, transcript only, warm (omniASR 3B Q4 with Cohere Transcribe 1) | 102.4 s (Whisper large v3 on the same card: 73.7 s) |
-| 20 s memo, transcript only, cold / warm | 12.3 s / 2.4 s |
-| 20 s memo, all stages, cold | 36.6 s |
-| Cold load: omniASR 3B Q4 / Cohere Transcribe 1 Q8 / Gemma E4B | 4.27 s / 4.27 s / 5.27 s (median of 3) |
-| VRAM after an unload | 1 MiB, freed within 0.02 s; 20 jobs in a row left 0 MiB behind |
-| Cohere Transcribe 2 (Q4_K, Q5_K layers), FLEURS English | CER 1.7, WER 4.7, real time factor 0.028, peak 1,860 MiB |
+| Page | What is in it |
+|---|---|
+| [Commands and configuration](docs/COMMANDS.md) | Every `bin/stack` command and every setting |
+| [Updating](docs/UPDATING.md) | Signed updates, what is checked, and an update with no network |
+| [GPU memory and performance](docs/PERFORMANCE.md) | The measured memory and speed, and how they were measured |
+| [Behaviour on failure and limits](docs/LIMITS.md) | What happens when the card is full or a model crashes, and what the stack does not do |
+| [GPU backends](docs/BACKENDS.md) | NVIDIA, AMD, Vulkan, Intel and CPU, and what each model falls back to |
+| [Encrypted link to the stack (mutual TLS)](docs/MTLS.md) | Let in only the devices that hold your certificate |
+| [Out of memory: the guard, the 503 and the ladder](docs/OOM-LADDER.md) | What the guard and the router do when the card is full, step by step |
+| [The overlay: your machine's own parts](docs/OVERLAY.md) | Add your own addresses, models and services without editing a public file |
+| [Setting up the stack on a new machine](docs/SETUP.md) | The full installation, in order |
+| [Text to speech](docs/TTS.md) | The voices, the routes and the measured speed |
+| [The GPU lease and the voice group](docs/VOICE-LEASE.md) | How a voice conversation keeps the card for itself |
 
 ## Where it fits in Texzel
 

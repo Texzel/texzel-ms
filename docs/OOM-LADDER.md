@@ -1,6 +1,6 @@
 # Out of memory: the guard, the 503 and the ladder
 
-Written 2026-11-28 (texzel `docs/plan-hardware-profiles.md`, section 7). Fixes found on the box the same day are marked "fixed".
+Written 2026-11-28. Fixes found on the test machine the same day are marked "fixed".
 
 ## gpu-guard.sh refuses (fixed)
 
@@ -18,7 +18,7 @@ router reads the error:
 * `services/router/ladder.py` `check()` turns a reply into `NoRoom` when its body has an out of memory line (CUDA, llama.cpp,
   torch, pyannote), the exit code 75, a nested router's "no room", or "exited prematurely" while the free VRAM is under the
   stage's budget (`NEED_MB`, the gpu-guard numbers). **Since 2026-11-28 "exited prematurely" is no room whatever the free memory says at
-  that moment** (see the W5 fix below): the squeeze may be over by the time the reply is read.
+  that moment** (see the fix below): the squeeze may be over by the time the reply is read.
 * The chunk route (`/v1/audio/transcriptions`, `/inference`) answers **HTTP 503** `{"error": "no room", "code": "no_room",
   "state": "waiting_for_gpu", "retry_after_s": 600}`. It no longer swallows the error as an empty text.
 * Any other error is not retried and keeps its status.
@@ -63,7 +63,7 @@ Not built here (Texzel side): parking a job for 24 hours with a retry every 10 m
   parakeet-gpu`, 14.5 s warm (20.6 s cold) and the same file with `device=cpu`: `X-Device: cpu`, `X-Routed-Model: parakeet`, 14.1 s. With a holder
   that left 1,500 MB free (the guard needs 2,000) `device=gpu` was refused by the guard and the router answered from the processor,
   labelled `X-Device: cpu`, `X-Routed-Model: parakeet` (40 s, cold). A low priority Blender render was using all 4 cores during these runs, so the speeds are not clean; the GPU was not faster than the processor for this 75 s file.
-* **The ladder with real out of memory (W5, 50 Tamil clips, one job each, Compact card 5,767 MiB free and Balanced 7,815 MiB free).** A holder
+* **The ladder with real out of memory (50 Tamil clips, one job each, Compact card 5,767 MiB free and Balanced 7,815 MiB free).** A holder
   of our own took the card for each clip: A none (20 clips), B all of it for 9 s (10), C leaving 2,400 MiB for the whole job (10), D leaving 800 MiB
   (10). The guard wait was 5 s (`GPU_GUARD_WAIT_S=5`) to keep the run short.
 
@@ -101,7 +101,7 @@ Not built here (Texzel side): parking a job for 24 hours with a retry every 10 m
 
 ## The voice path follows the ladder (2026-11-28)
 
-Found in W7: a 6 GB holder on the card and the 8 GB voice set gave HTTP 500 at the first voice turn (Gemma 4 E4B refused by the guard after
+Found in a test: a 6 GB holder on the card and the 8 GB voice set gave HTTP 500 at the first voice turn (Gemma 4 E4B refused by the guard after
 Cohere and bge-m3 were on the card). Now (`scripts/gpu_lease.py`, `services/router/leases.py`):
 
 | Step | What happens |

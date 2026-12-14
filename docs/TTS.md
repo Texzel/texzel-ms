@@ -1,6 +1,6 @@
-# TTS service (WP-V5)
+# Text to speech
 
-`services/tts/` is the text to speech service (texzel `docs/plan-voice-ask.md`, section 5). Standard library only, Python 3.11 or newer.
+`services/tts/` is the text to speech service. Standard library only, Python 3.11 or newer.
 llama-swap runs it as two models: `tts` (the front, in the persistent `cpu` group, no VRAM) and `tts-gpu` (the GPU role, behind
 `gpu-guard.sh 1200`, in the exclusive `voice` group). Reach the front at `$SPEECH_SERVER/upstream/tts/...`.
 
@@ -67,9 +67,9 @@ Every audio reply says it is AI made, in two places:
 * CrispASR also embeds its own inaudible watermark and writes its own tags. The service keeps the watermark on for every engine (it is not
   switched off) and adds its tags to the file it sends.
 
-## Which model speaks (owner decision 2026-11-28)
+## Which model speaks
 
-* `model: auto`: **Kokoro 82M on the GPU** when the card has 8 GB or more, a voice lease is held (`scripts/gpu_lease.py`, WP-V6), no
+* `model: auto`: **Kokoro 82M on the GPU** when the card has 8 GB or more, a voice lease is held (`scripts/gpu_lease.py`), no
   busy hook of the overlay or a whole card lease holds the card, and the free VRAM covers 888 MiB plus a 800 MiB margin.
 * Otherwise **Piper lessac on the CPU**: no GPU, a card under 8 GB, the lease refused, a render holds the card, no room, or the GPU
   service failed. The fallback is automatic, per turn, and logged (`tts fallback to piper-lessac on the cpu: <reason>`).
@@ -109,7 +109,7 @@ Run with the real CrispASR 0.8.54 CUDA build on the RTX 3060, through the servic
   `--no-spoken-disclaimer --accept-marking-responsibility` (server: `spoken_disclaimer: false`). **Decided 2026-11-28: off by default**, a
   request option turns it on, see "Spoken AI notice". Measured 2026-11-28 with the warm engine, notice off: a 2.7 s sentence in 2.4 s
   through the service (2.2 to 2.7; the same sentence took 5.4 s before, with the notice and a process per sentence). The CPU timings are
-  upper bounds: a Blender render of someone else used about 560 percent of the 4 cores during every run (WP-V0 measured RTF 0.36 on a quiet
+  upper bounds: a Blender render of someone else used about 560 percent of the 4 cores during every run (an earlier test measured RTF 0.36 on a quiet
   box; CrispASR's own server gave RTF 0.7 to 1.3 here, with `-t 4` the best).
 * **Kitten TTS 0.8 nano on the processor** (new adapter, onnxruntime plus espeak-ng from `espeakng-loader`): the files install through the
   download route (sha256 checked), 8 voices, warm median **1.05 s per sentence of 6.6 s of speech, RTF 0.16** (0.89 to 1.25 s; cold first

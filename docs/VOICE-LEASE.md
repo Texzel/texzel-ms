@@ -1,6 +1,6 @@
-# The GPU lease and the voice group (WP-V6)
+# The GPU lease and the voice group
 
-Texzel `docs/plan-voice-ask.md`, section 6.3. Code: `scripts/gpu_lease.py` (the registry), `services/router/leases.py` (the routes and the
+Code: `scripts/gpu_lease.py` (the registry), `services/router/leases.py` (the routes and the
 warm up), the `voice` group in `templates/llama-swap/llama-swap.yaml`.
 
 ## The promise
@@ -77,7 +77,7 @@ the other). What this design does about it:
    is to ask for the lease earlier (when the device wakes, not at the first press), which is Texzel's side. Gemma's 12 s cannot be
    hidden below the time between press and end of speech by this service alone.
 
-**Measured on an RTX 3060 12 GB, 2026-11-28** (texzel `docs/plan-voice-ask.md` 6.8): the first turn from an empty card took 18.2 s without the warm up and 7.0 s with it (the owner speaking for 5 s), 9.0 s with 3 s of speech. All five models were loaded about 16 s after the grant. A warm turn takes 3.7 to 3.9 s on the server: 2.2 s of it was Kokoro, because the TTS service started `crispasr` for each sentence and loaded the model again. **Fixed 2026-11-28:** the service keeps a warm `crispasr --server` per voice, Kokoro takes 0.94 s a sentence (0.70 s of it the engine, a busy processor included) and the engine leaves the card with the lease (`docs/TTS.md`, "The warm engine"). The full English set (Cohere Q8, E4B, bge-m3, Kokoro) measured 7,345 MiB resident, warm up 14.3 s from an empty card.
+**Measured on an RTX 3060 12 GB, 2026-11-28**: the first turn from an empty card took 18.2 s without the warm up and 7.0 s with it (the owner speaking for 5 s), 9.0 s with 3 s of speech. All five models were loaded about 16 s after the grant. A warm turn takes 3.7 to 3.9 s on the server: 2.2 s of it was Kokoro, because the TTS service started `crispasr` for each sentence and loaded the model again. **Fixed 2026-11-28:** the service keeps a warm `crispasr --server` per voice, Kokoro takes 0.94 s a sentence (0.70 s of it the engine, a busy processor included) and the engine leaves the card with the lease (`docs/TTS.md`, "The warm engine"). The full English set (Cohere Q8, E4B, bge-m3, Kokoro) measured 7,345 MiB resident, warm up 14.3 s from an empty card.
 
 ## Tests
 
